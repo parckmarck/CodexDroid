@@ -12,18 +12,20 @@ import android.os.Build
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import io.evanescia.agydroid.app.AgyDroidApp
 import io.evanescia.agydroid.app.MainActivity
+import io.evanescia.agydroid.core.agent.engine.ForegroundSessionState
+import io.evanescia.agydroid.core.agent.engine.ForegroundSessionState.Command
+import io.evanescia.agydroid.core.agent.engine.ForegroundSessionState.Decision
 import io.evanescia.agydroid.core.runtime.StopTriggerSource
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * Foreground service hosting the persistent `agy acp --stdio` session,
+ * Foreground service hosting the active agent session,
  * timeout-bounded `WakeLock`/`WifiLock` acquisition (15-minute ceiling per active turn so
  * screen-off 3+ minute tasks never stall while preventing infinite battery drain),
  * process-group cleanup, and notification-bar cancel/emergency-stop controls.
@@ -35,7 +37,7 @@ class AgySessionService : LifecycleService() {
 
     override fun onCreate() {
         super.onCreate()
-        (application as AgyDroidApp).runtimeEnvManager.refreshEmergencyOverlay()
+        (application as AgyDroidApp).hostFacade.deviceControl.refreshEmergencyOverlay()
         ensureNotificationChannel(this)
         initLocks()
     }
@@ -43,78 +45,51 @@ class AgySessionService : LifecycleService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         val app = application as AgyDroidApp
-
-        when (intent?.action) {
-            ACTION_CANCEL_TURN -> {
-                app.runtimeEnvManager.acpSessionController.cancelActiveTurn()
-                promoteToForeground(statusText = "正在取消当前对话轮次...", turnActive = false)
-                releaseTurnLocks()
-                return START_NOT_STICKY
-            }
-
-            ACTION_EMERGENCY_STOP -> {
-                releaseTurnLocks()
-                lifecycleScope.launch {
-                    try {
-                        app.runtimeEnvManager.executeThreeTierEmergencyStop(
-                            triggerSource = StopTriggerSource.NOTIFICATION,
-                            stopProcessAfterCooperativeCancel = true,
-                        )
-                    } finally {
-                        if (stopSelfResult(startId)) stopForeground(STOP_FOREGROUND_REMOVE)
-                    }
-                }
-                return START_NOT_STICKY
-            }
-
-            ACTION_TURN_ACTIVE -> {
-                val status = intent.getStringExtra(EXTRA_STATUS_TEXT) ?: "正在执行对话任务（锁屏保活中）"
-                acquireTimeoutBoundedLocks()
-                promoteToForeground(statusText = status, turnActive = true)
-                return START_STICKY
-            }
-
-            ACTION_TURN_IDLE -> {
-                if (hasLiveActiveTurn(app)) {
-                    acquireTimeoutBoundedLocks()
-                    promoteToForeground(statusText = "正在执行对话与工具任务（后台防断流保护中）", turnActive = true)
-                    return START_STICKY
-                }
-                releaseTurnLocks()
-                promoteToForeground(statusText = "ACP 常驻会话空闲就绪", turnActive = false)
-                return START_NOT_STICKY
-            }
-
-            ACTION_STOP_SERVICE -> {
-                if (hasLiveActiveTurn(app)) {
-                    acquireTimeoutBoundedLocks()
-                    promoteToForeground(statusText = "正在执行对话与工具任务（后台防断流保护中）", turnActive = true)
-                    return START_STICKY
-                }
-                releaseTurnLocks()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelfResult(startId)
-                return START_NOT_STICKY
-            }
-
-            else -> {
-                if (hasLiveActiveTurn(app)) {
-                    acquireTimeoutBoundedLocks()
-                    promoteToForeground(statusText = "正在执行对话与工具任务（后台防断流保护中）", turnActive = true)
-                    return START_STICKY
-                }
-                promoteToForeground(statusText = "ACP 会话守护已就绪", turnActive = false)
-                return START_NOT_STICKY
-            }
+        val engine = app.hostFacade.engineOrchestrator.activeEngine.value
+        val command = commandFor(intent?.action)
+        if (command == Command.CANCEL) engine.cancelActiveTurn()
+        val decision = sessions.onStartCommand(
+            command, intent?.getLongExtra(EXTRA_GEN, 0L) ?: 0L, app.hostFacade.productProfile, engine.state.value,
+        )
+        val status = when (decision) {
+            Decision.ACTIVE -> intent?.getStringExtra(EXTRA_STATUS_TEXT) ?: "正在执行对话与工具任务（后台防断流保护中）"
+            Decision.IDLE -> "常驻会话空闲就绪"
+            Decision.STOP -> "正在停止会话服务..."
+            Decision.HALT -> "正在执行紧急停止..."
         }
+        val promoted = promoteToForeground(status, decision == Decision.ACTIVE)
+        if (promoted && decision == Decision.ACTIVE) acquireTimeoutBoundedLocks() else releaseTurnLocks()
+        if (decision == Decision.HALT) {
+            lifecycleScope.launch {
+                try {
+                    app.hostFacade.deviceControl.executeThreeTierEmergencyStop(
+                        triggerSource = StopTriggerSource.NOTIFICATION,
+                        stopBackend = true,
+                    )
+                } finally {
+                    stopForegroundAndSelf(startId)
+                }
+            }
+        } else if (!promoted || decision == Decision.STOP) {
+            stopForegroundAndSelf(startId)
+        }
+        return START_NOT_STICKY
     }
 
-    private fun hasLiveActiveTurn(app: AgyDroidApp): Boolean {
-        val phase = app.runtimeEnvManager.acpSessionController.repository.currentSnapshot().turnPhase
-        return phase != io.evanescia.agydroid.core.acp.client.SessionRepository.TurnPhase.IDLE
+    private fun stopForegroundAndSelf(startId: Int) {
+        if (stopSelfResult(startId)) ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        sessions.onTimeout()
+        releaseTurnLocks()
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+        (application as AgyDroidApp).hostFacade.engineOrchestrator.activeEngine.value.cancelActiveTurn()
     }
 
     override fun onDestroy() {
+        sessions.onDestroy()
         releaseTurnLocks()
         super.onDestroy()
     }
@@ -141,6 +116,7 @@ class AgySessionService : LifecycleService() {
     }
 
     private fun acquireTimeoutBoundedLocks() {
+        if (lockTimeoutJob != null) return
         runCatching {
             cpuWakeLock?.acquire(MAX_TURN_LOCK_DURATION_MS)
         }
@@ -149,7 +125,6 @@ class AgySessionService : LifecycleService() {
                 netWifiLock?.acquire()
             }
         }
-        lockTimeoutJob?.cancel()
         lockTimeoutJob = lifecycleScope.launch {
             delay(MAX_TURN_LOCK_DURATION_MS)
             releaseTurnLocks()
@@ -172,19 +147,19 @@ class AgySessionService : LifecycleService() {
         }
     }
 
-    private fun promoteToForeground(statusText: String, turnActive: Boolean) {
-        val notification = buildForegroundNotification(statusText = statusText, turnActive = turnActive)
+    private fun promoteToForeground(statusText: String, turnActive: Boolean): Boolean {
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
         } else {
             0
         }
-        try {
+        return try {
+            val notification = buildForegroundNotification(statusText = statusText, turnActive = turnActive)
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+            true
         } catch (error: RuntimeException) {
             android.util.Log.w("AgySession", "Foreground start failed: ${error.javaClass.simpleName}")
-            releaseTurnLocks()
-            stopSelf()
+            false
         }
     }
 
@@ -249,6 +224,17 @@ class AgySessionService : LifecycleService() {
         const val ACTION_EMERGENCY_STOP = "io.evanescia.agydroid.action.EMERGENCY_STOP"
         const val ACTION_STOP_SERVICE = "io.evanescia.agydroid.action.STOP_SERVICE"
         const val EXTRA_STATUS_TEXT = "extra_status_text"
+        private const val EXTRA_GEN = "io.evanescia.agydroid.GEN"
+        private val sessions = ForegroundSessionState()
+
+        internal fun commandFor(action: String?) = when (action) {
+            ACTION_SESSION_CONNECTED, ACTION_TURN_IDLE -> Command.IDLE
+            ACTION_TURN_ACTIVE -> Command.ACTIVE
+            ACTION_STOP_SERVICE -> Command.STOP
+            ACTION_CANCEL_TURN -> Command.CANCEL
+            ACTION_EMERGENCY_STOP -> Command.HALT
+            else -> null
+        }
 
         fun ensureNotificationChannel(context: Context) {
             val manager = context.getSystemService(NotificationManager::class.java) ?: return
@@ -259,28 +245,7 @@ class AgySessionService : LifecycleService() {
             )
         }
 
-        fun createBridge(context: Context): io.evanescia.agydroid.core.runtime.AcpSessionController.ForegroundServiceBridge {
-            val appCtx = context.applicationContext
-            return object : io.evanescia.agydroid.core.runtime.AcpSessionController.ForegroundServiceBridge {
-                override fun onSessionConnected() {
-                    dispatchServiceAction(appCtx, ACTION_SESSION_CONNECTED, null, requireForegroundStart = true)
-                }
-
-                override fun onTurnActive(statusText: String) {
-                    dispatchServiceAction(appCtx, ACTION_TURN_ACTIVE, statusText, requireForegroundStart = true)
-                }
-
-                override fun onTurnIdle() {
-                    dispatchServiceAction(appCtx, ACTION_TURN_IDLE, null, requireForegroundStart = false)
-                }
-
-                override fun onSessionStopped() {
-                    dispatchServiceAction(appCtx, ACTION_STOP_SERVICE, null, requireForegroundStart = false)
-                }
-            }
-        }
-
-        private fun dispatchServiceAction(
+        internal fun dispatchServiceAction(
             appCtx: Context,
             action: String,
             statusText: String?,
@@ -293,10 +258,10 @@ class AgySessionService : LifecycleService() {
                         putExtra(EXTRA_STATUS_TEXT, statusText)
                     }
                 }
-                if (requireForegroundStart) {
-                    ContextCompat.startForegroundService(appCtx, intent)
-                } else {
-                    appCtx.startService(intent)
+                sessions.dispatch(commandFor(action) ?: return, requireForegroundStart) { generation ->
+                    intent.putExtra(EXTRA_GEN, generation)
+                    if (requireForegroundStart) appCtx.startForegroundService(intent) != null
+                    else appCtx.startService(intent) != null
                 }
             } catch (error: RuntimeException) {
                 android.util.Log.w("AgySession", "Service dispatch failed: ${error.javaClass.simpleName}")

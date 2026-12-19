@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
-# Downloads and SHA-256-verifies open-source runtime bootstrap assets locked in
-# config/upstream-assets.lock.env before packaging Debug/Release APKs.
-# Closed-source `agy` CLI is NEVER downloaded or bundled by this script.
+# Stage the SHA-256-locked open-source runtime for :app (AgyDroid Studio) and
+# :app-codex full (CodexDroid) only. Never stage anything for CodexDroid Remote.
+# Never download or bundle closed-source `agy` or `codex` CLI binaries.
 set -eu
 
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -15,11 +15,9 @@ fi
 # shellcheck disable=SC1090
 . "$LOCK_FILE"
 
-ASSETS_DIR="$REPO_ROOT/app/src/main/assets"
-JNILIBS_DIR="$REPO_ROOT/app/src/main/jniLibs/arm64-v8a"
 TMP_DIR="$REPO_ROOT/build/upstream-staging"
 CURL_UA="Debian APT-HTTP/1.3 (AgyDroid Asset Stager)"
-mkdir -p "$ASSETS_DIR" "$JNILIBS_DIR" "$TMP_DIR"
+mkdir -p "$TMP_DIR"
 
 verify_sha256() {
     file_path="$1"
@@ -55,11 +53,9 @@ fetch_verified() {
 }
 
 fetch_verified "$TERMUX_BOOTSTRAP_URL" "$TERMUX_BOOTSTRAP_SHA256" "$TMP_DIR/bootstrap-aarch64.zip" "bootstrap-aarch64.zip"
-cp -f "$TMP_DIR/bootstrap-aarch64.zip" "$ASSETS_DIR/bootstrap-aarch64.zip"
 
 unzip -p "$TMP_DIR/bootstrap-aarch64.zip" etc/tls/cert.pem > "$TMP_DIR/cacert.pem"
 verify_sha256 "$TMP_DIR/cacert.pem" "$CURL_CACERT_SHA256" "cacert.pem"
-cp -f "$TMP_DIR/cacert.pem" "$ASSETS_DIR/cacert.pem"
 
 stage_deb_so() {
     deb_url="$1"
@@ -82,21 +78,40 @@ stage_deb_so() {
         echo "ERROR: Expected exactly one $member_glob inside $deb_name" >&2
         exit 1
     fi
-    cp -f "$FOUND_SO" "$JNILIBS_DIR/$dest_so"
+    cp -f "$FOUND_SO" "$TMP_DIR/$dest_so"
 }
 
 stage_deb_so "${TERMUX_PROOT_DEB_URL:-}" "${TERMUX_PROOT_DEB_SHA256:-}" "proot-aarch64.deb" "proot" "libproot.so"
-cp -f "$TMP_DIR/extract-proot-aarch64.deb/data/data/com.termux/files/usr/libexec/proot/loader" "$JNILIBS_DIR/libproot-loader.so"
+cp -f "$TMP_DIR/extract-proot-aarch64.deb/data/data/com.termux/files/usr/libexec/proot/loader" "$TMP_DIR/libproot-loader.so"
 stage_deb_so "${TERMUX_LIBTALLOC_DEB_URL:-}" "${TERMUX_LIBTALLOC_DEB_SHA256:-}" "libtalloc-aarch64.deb" "libtalloc.so*" "libtalloc.so"
 stage_deb_so "${TERMUX_SHMEM_DEB_URL:-}" "${TERMUX_SHMEM_DEB_SHA256:-}" "libandroid-shmem-aarch64.deb" "libandroid-shmem.so*" "libandroid-shmem.so"
 
-if [ "${REQUIRE_NATIVE_SO:-false}" = "true" ]; then
-    for required_so in libproot.so libproot-loader.so libtalloc.so libandroid-shmem.so; do
-        if [ ! -f "$JNILIBS_DIR/$required_so" ]; then
-            echo "ERROR: REQUIRE_NATIVE_SO=true but $JNILIBS_DIR/$required_so is missing." >&2
-            exit 1
-        fi
-    done
-fi
+stage_file() {
+    cp -f "$TMP_DIR/$1" "$2/$1.part"
+    verify_sha256 "$2/$1.part" "$3" "$2/$1"
+    mv -f "$2/$1.part" "$2/$1"
+}
+
+for target in "$REPO_ROOT/app/src/main" "$REPO_ROOT/app-codex/src/full"; do
+    assets="$target/assets"
+    libs="$target/jniLibs/arm64-v8a"
+    mkdir -p "$assets" "$libs"
+    stage_file bootstrap-aarch64.zip "$assets" "$TERMUX_BOOTSTRAP_SHA256"
+    stage_file cacert.pem "$assets" "$CURL_CACERT_SHA256"
+    stage_file libproot.so "$libs" "$TERMUX_PROOT_SO_SHA256"
+    stage_file libproot-loader.so "$libs" "$TERMUX_PROOT_LOADER_SO_SHA256"
+    stage_file libtalloc.so "$libs" "$TERMUX_LIBTALLOC_SO_SHA256"
+    stage_file libandroid-shmem.so "$libs" "$TERMUX_SHMEM_SO_SHA256"
+
+    if [ "${REQUIRE_NATIVE_SO:-false}" = "true" ]; then
+        for required in "$assets/bootstrap-aarch64.zip" "$assets/cacert.pem" \
+            "$libs/libproot.so" "$libs/libproot-loader.so" "$libs/libtalloc.so" "$libs/libandroid-shmem.so"; do
+            if [ ! -s "$required" ]; then
+                echo "ERROR: REQUIRE_NATIVE_SO=true but $required is missing or empty." >&2
+                exit 1
+            fi
+        done
+    fi
+done
 
 echo "==> Runtime asset staging completed successfully."

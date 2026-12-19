@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">CodexDroid</string>
+    <string name="accessibility_service_label">CodexDroid 设备控制助手</string>
+</resources>

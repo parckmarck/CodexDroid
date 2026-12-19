@@ -141,10 +141,13 @@ cp -f "$BOOTSTRAP_LOCK_FILE" "$OUT_DIR/bootstrap-packages-sources.lock.tsv"
 
 MANIFEST="$OUT_DIR/GPL_SOURCE_MANIFEST.md"
 cat > "$MANIFEST" <<EOF
-# AgyDroid Release GPL / Open-Source Corresponding Source Manifest
+# AgyDroid Studio and CodexDroid: GPL / Open-Source Corresponding Source Manifest
 
-This release of **AgyDroid (\`io.evanescia.agydroid\`)** is licensed under **GPL-3.0-or-later**.
-Closed-source \`agy\` CLI binaries are **never** bundled in the APK or release archives.
+- **AgyDroid Studio (\`io.evanescia.agydroid\`)**: GPL-3.0-or-later. Bundles the verified open-source Termux bootstrap, PRoot, talloc, libandroid-shmem and termux-app terminal components.
+- **CodexDroid (\`io.evanescia.codexdroid\`)**: GPL-3.0-or-later. Bundles the identical verified open-source runtime covered by this archive.
+- **CodexDroid Remote (\`io.evanescia.codexdroid.remote\`)**: Pure Kotlin/Android remote client (\`targetSdk = 35\`). Distributes no GPL native binaries or bootstrap.
+
+Closed-source \`agy\` and \`codex\` CLI binaries are **never** bundled in any APK or release archive.
 
 ## Locked Binary & Corresponding Source Mapping
 

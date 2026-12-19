@@ -74,7 +74,7 @@ object StorageWorkspaceHelper {
 
     /**
      * Deletes user files inside the private `files/home/workspace` directory and clears conversation
-     * history directories under `files/home/.gemini` while preserving `files/usr`, `files/bin/agy`,
+     * history directories under `.gemini` and `.codex` while preserving `files/usr`, `files/bin/agy`,
      * active login credentials, and ALL external targets pointed to by symbolic links.
      *
      * Security invariants:
@@ -84,6 +84,7 @@ object StorageWorkspaceHelper {
      *    are unlinked as links without ever deleting files in their target directories.
      */
     fun clearPrivateWorkspaceAndConversationHistory(paths: RuntimePaths): WorkspaceCleanupResult {
+        if (Files.isSymbolicLink(paths.filesDir.toPath())) throw SecurityException("拒绝清理：files 是软链接")
         Files.createDirectories(paths.filesDir.toPath())
         val appFilesReal = paths.filesDir.toPath().toRealPath(LinkOption.NOFOLLOW_LINKS)
 
@@ -124,23 +125,23 @@ object StorageWorkspaceHelper {
             Files.createDirectories(workspacePath)
         }
 
-        val geminiPath = paths.geminiDir.toPath()
-        if (Files.isSymbolicLink(geminiPath)) {
-            throw SecurityException("拒绝清理：检测到 .gemini 目录异常为软链接 ($geminiPath)")
-        }
-        if (Files.isDirectory(geminiPath, LinkOption.NOFOLLOW_LINKS)) {
-            val geminiReal = geminiPath.toRealPath(LinkOption.NOFOLLOW_LINKS)
-            if (!geminiReal.startsWith(appFilesReal) || geminiReal == appFilesReal) {
-                throw SecurityException("拒绝清理：.gemini 路径不在应用私有目录内 ($geminiReal)")
+        fun clearHistory(root: Path, names: List<String>) {
+            if (Files.isSymbolicLink(root)) throw SecurityException("拒绝清理：历史目录异常为软链接 ($root)")
+            if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) return
+            val real = root.toRealPath(LinkOption.NOFOLLOW_LINKS)
+            if (!real.startsWith(appFilesReal) || real == appFilesReal) {
+                throw SecurityException("拒绝清理：历史目录不在应用私有目录内 ($real)")
             }
-            for (dirName in listOf("conversations", "history", "tmp", "checkpoints")) {
-                val histPath = geminiPath.resolve(dirName)
+            for (dirName in names) {
+                val histPath = root.resolve(dirName)
                 if (Files.exists(histPath, LinkOption.NOFOLLOW_LINKS)) {
-                    deleteTreeNoFollowLinks(histPath, allowedAncestor = geminiReal)
+                    deleteTreeNoFollowLinks(histPath, allowedAncestor = real)
                     count++
                 }
             }
         }
+        clearHistory(paths.geminiDir.toPath(), listOf("conversations", "history", "tmp", "checkpoints"))
+        clearHistory(paths.codexHomeDir.toPath(), listOf("sessions", "archived_sessions"))
 
         return WorkspaceCleanupResult(
             deletedEntries = count,

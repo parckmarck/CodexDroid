@@ -9,6 +9,7 @@ import io.evanescia.agydroid.core.acp.protocol.JsonRpcRequest
 import io.evanescia.agydroid.core.acp.protocol.JsonRpcResponse
 import io.evanescia.agydroid.core.acp.protocol.RequestPermissionParams
 import io.evanescia.agydroid.core.acp.protocol.RequestPermissionResult
+import io.evanescia.agydroid.core.agent.transport.JsonRpcFrameTransport
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -19,7 +20,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -82,7 +82,7 @@ class JsonRpcConnection(
         get() = unexpectedDisconnectObserved.get()
 
     @Volatile
-    private var duplexSession: AcpProcessTransport.DuplexSession? = null
+    private var duplexSession: JsonRpcFrameTransport? = null
 
     @Volatile
     private var readerScope: CoroutineScope? = null
@@ -111,23 +111,28 @@ class JsonRpcConnection(
     fun attach(
         session: AcpProcessTransport.DuplexSession,
         parentScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    ) = attach(session.frameTransport, parentScope)
+
+    fun attach(
+        transport: JsonRpcFrameTransport,
+        parentScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     ) {
         closedExplicitly.set(false)
         disconnectReported.set(false)
         unexpectedDisconnectObserved.set(false)
         lastInboundActivityAtMs.set(System.currentTimeMillis())
-        duplexSession = session
+        duplexSession = transport
         val connScope = CoroutineScope(parentScope.coroutineContext + SupervisorJob())
         readerScope = connScope
         readerJob = connScope.launch(Dispatchers.IO) {
-            runReadLoop(session, connScope)
+            runReadLoop(transport, connScope)
         }
     }
 
     val isAttachedAndOpen: Boolean
         get() {
             val s = duplexSession ?: return false
-            return !s.isClosed() && !closedExplicitly.get()
+            return !s.isClosed && !closedExplicitly.get()
         }
 
     /**
@@ -147,9 +152,7 @@ class JsonRpcConnection(
         val wire = AcpJson.encodeToString(JsonRpcRequest.serializer(), req)
 
         try {
-            withContext(Dispatchers.IO) {
-                session.writeFrameLine(wire)
-            }
+            session.writeFrame(wire)
             return withTimeout(timeoutMs) {
                 deferred.await()
             }
@@ -198,9 +201,7 @@ class JsonRpcConnection(
                 }
             }
             try {
-                withContext(Dispatchers.IO) {
-                    session.writeFrameLine(wire)
-                }
+                session.writeFrame(wire)
                 deferred.await()
             } finally {
                 watchdog.cancel()
@@ -219,9 +220,7 @@ class JsonRpcConnection(
         val session = duplexSession ?: throw TransportClosedException("ACP connection is not attached")
         val notification = JsonRpcNotification(method = method, params = params)
         val wire = AcpJson.encodeToString(JsonRpcNotification.serializer(), notification)
-        withContext(Dispatchers.IO) {
-            session.writeFrameLine(wire)
-        }
+        session.writeFrame(wire)
     }
 
     /**
@@ -242,13 +241,13 @@ class JsonRpcConnection(
     }
 
     private suspend fun runReadLoop(
-        session: AcpProcessTransport.DuplexSession,
+        session: JsonRpcFrameTransport,
         connScope: CoroutineScope,
     ) {
         var loopError: Throwable? = null
         try {
-            while (connScope.isActive && !session.isClosed()) {
-                val rawLine = session.readNextFrameLine() ?: break
+            while (connScope.isActive && !session.isClosed) {
+                val rawLine = session.readNextFrame() ?: break
                 val trimmed = rawLine.trim()
                 if (trimmed.isEmpty() || !trimmed.startsWith("{")) {
                     // Ignore stray non-JSON banners if any ever leak onto stdout
@@ -312,14 +311,16 @@ class JsonRpcConnection(
             if (unexpected) {
                 unexpectedDisconnectObserved.set(true)
             }
-            val stderrSummary = session.recentStderrSummary()
+            val stderrSummary = runCatching {
+                session.recentDiagnosticTail().lines().takeLast(15).joinToString("\n")
+            }.getOrDefault("")
             val closeCause = loopError ?: TransportClosedException(
                 buildString {
                     append("ACP process stream closed")
                     if (stderrSummary.isNotBlank()) append(": ").append(stderrSummary.lines().last())
                 },
             )
-            session.close()
+            runCatching { session.close() }
             // Invoke disconnectListener BEFORE waking pending request waiters or cancelling permission jobs
             // so SessionRepository records mid-turn crash banners while turnPhase is still STREAMING/WAITING_APPROVAL.
             if (disconnectReported.compareAndSet(false, true)) {
@@ -337,12 +338,12 @@ class JsonRpcConnection(
     }
 
     private suspend fun handleInboundAgentRequest(
-        session: AcpProcessTransport.DuplexSession,
+        session: JsonRpcFrameTransport,
         idElem: JsonElement,
         method: String,
         paramsElem: JsonElement?,
     ) {
-        if (session.isClosed() || closedExplicitly.get() || unexpectedDisconnectObserved.get()) {
+        if (session.isClosed || closedExplicitly.get() || unexpectedDisconnectObserved.get()) {
             return
         }
         if (method != AcpMethods.SESSION_REQUEST_PERMISSION) {
@@ -351,7 +352,7 @@ class JsonRpcConnection(
                 error = JsonRpcError(code = -32601, message = "Method not supported by client: $method"),
             )
             runCatching {
-                session.writeFrameLine(
+                session.writeFrame(
                     AcpJson.encodeToString(JsonRpcDynamicResponse.serializer(), unsupportedResp),
                 )
             }
@@ -368,7 +369,7 @@ class JsonRpcConnection(
                 error = JsonRpcError(code = -32602, message = "Invalid params for session/request_permission"),
             )
             runCatching {
-                session.writeFrameLine(
+                session.writeFrame(
                     AcpJson.encodeToString(JsonRpcDynamicResponse.serializer(), badParamsResp),
                 )
             }
@@ -378,7 +379,7 @@ class JsonRpcConnection(
         val requestKey = idElem.toString()
         val decisionDeferred = CompletableDeferred<RequestPermissionResult>()
         activePermissionJobs[requestKey] = decisionDeferred
-        if (session.isClosed() || closedExplicitly.get() || unexpectedDisconnectObserved.get()) {
+        if (session.isClosed || closedExplicitly.get() || unexpectedDisconnectObserved.get()) {
             activePermissionJobs.remove(requestKey)
             return
         }
@@ -420,7 +421,7 @@ class JsonRpcConnection(
             result = AcpJson.encodeToJsonElement(RequestPermissionResult.serializer(), result),
         )
         runCatching {
-            session.writeFrameLine(
+            session.writeFrame(
                 AcpJson.encodeToString(JsonRpcDynamicResponse.serializer(), response),
             )
         }
@@ -433,7 +434,7 @@ class JsonRpcConnection(
             waiter.completeExceptionally(TransportClosedException("ACP connection closed"))
         }
         pendingCalls.clear()
-        duplexSession?.close()
+        runCatching { duplexSession?.close() }
         readerJob?.cancel()
         readerScope?.cancel()
     }

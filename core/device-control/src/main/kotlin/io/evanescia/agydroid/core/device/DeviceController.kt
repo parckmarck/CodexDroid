@@ -1,5 +1,8 @@
 package io.evanescia.agydroid.core.device
 
+internal fun String?.isHostPackage() = this == "io.evanescia.agydroid" ||
+    this == "io.evanescia.codexdroid" || this == "io.evanescia.codexdroid.remote"
+
 /**
  * Structured device-control domain exception carrying a stable machine-readable [errorCode]
  * (e.g., `FLAG_SECURE_PROTECTED`, `SENSITIVE_PASSWORD_FIELD`, `BACKEND_UNAVAILABLE`).
@@ -130,8 +133,8 @@ interface DeviceController {
     ) {
         fun isEmergencyBallAbove(focused: VisibleWindowInfo?): Boolean =
             focused?.isFocused == true && focused.isApplicationWindow && !focused.packageName.isNullOrBlank() &&
-                focused.packageName != "io.evanescia.agydroid" && focused.windowToken != windowToken &&
-                packageName == "io.evanescia.agydroid" && !isFocused && isOverlayWindow &&
+                !focused.packageName.isHostPackage() && focused.windowToken != windowToken &&
+                packageName.isHostPackage() && !isFocused && isOverlayWindow &&
                 !isApplicationWindow && bounds?.isValid == true &&
                 windowTitle == io.evanescia.agydroid.core.device.service.EmergencyStopOverlay.WINDOW_TITLE
     }
@@ -268,6 +271,8 @@ interface DeviceController {
 
     val displayScaler: DisplayScaler
         get() = DisplayScaler()
+
+    fun invalidateObservation() = displayScaler.clearLatestViewport()
 
     fun actionCancellability(toolName: String): ActionCancellability =
         when (toolName) {

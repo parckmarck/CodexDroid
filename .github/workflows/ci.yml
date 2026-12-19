@@ -19,7 +19,7 @@ jobs:
   verify-and-build:
     name: Unit Tests, Lint, Debug & Release (R8) Build
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -27,14 +27,21 @@ jobs:
 
       - name: Verify shell syntax and non-bundling compliance
         run: |
-          set -eu
-          for script in gradlew scripts/*.sh app/src/main/assets/shims/*; do sh -n "$script"; done
+          set -euo pipefail
+          for script in gradlew scripts/*.sh app/src/main/assets/shims/* app-codex/src/full/assets/shims/*; do sh -n "$script"; done
           PYTHONPYCACHEPREFIX="$RUNNER_TEMP/pycache" python3 -m py_compile scripts/*.py
-          set -o pipefail
           git ls-files -z | python3 scripts/verify-apk-release-gates.py --check-tracked-files
           python3 -B -m unittest discover -s scripts -p 'test_release_gates.py'
-          if [ -f "app/src/main/assets/agy" ] || [ -f "app/src/main/assets/bin/agy" ]; then
-            echo "ERROR: Closed-source agy binary must NEVER be committed or bundled in APK assets!" >&2
+          for assets in app/src/main/assets app-codex/src/full/assets app-codex/src/remote/assets; do
+            for binary in agy bin/agy antigravity bin/antigravity codex bin/codex codex-code-mode-host bin/codex-code-mode-host; do
+              if [ -e "$assets/$binary" ] || [ -L "$assets/$binary" ]; then
+                echo "Forbidden CLI binary: $assets/$binary" >&2
+                exit 1
+              fi
+            done
+          done
+          if [ -e app-codex/src/full/assets/shims/agy ] || [ -L app-codex/src/full/assets/shims/agy ]; then
+            echo "CodexDroid Full must not contain the agy shim." >&2
             exit 1
           fi
 
@@ -56,7 +63,7 @@ jobs:
           validate-wrappers: false
 
       - name: Run all module JVM unit tests
-        run: ./gradlew testDebugUnitTest
+        run: ./gradlew testDebugUnitTest :app-codex:testFullDebugUnitTest :app-codex:testRemoteDebugUnitTest
 
       - name: Generate ephemeral keystore for CI Release R8 packaging verification
         id: signing
@@ -83,11 +90,22 @@ jobs:
           SIGNING_STORE_PASSWORD: ${{ steps.signing.outputs.temporary_password }}
           SIGNING_KEY_ALIAS: agydroid-ci
           SIGNING_KEY_PASSWORD: ${{ steps.signing.outputs.temporary_password }}
-        run: ./gradlew lintRelease assembleDebug assembleRelease :app:compileDebugAndroidTestKotlin
+        run: |
+          ./gradlew lintRelease :app-codex:lintFullRelease :app-codex:lintRemoteRelease \
+            :app:assembleDebug :app:assembleRelease \
+            :app-codex:assembleFullDebug :app-codex:assembleFullRelease \
+            :app-codex:assembleRemoteDebug :app-codex:assembleRemoteRelease \
+            :app:compileDebugAndroidTestKotlin
 
       - name: Verify APK inventory, serializers and R8 entry points
         run: |
-          python3 scripts/verify-apk-release-gates.py --expected-version-name 1.0.0 app/build/outputs/mapping/release/mapping.txt app/build/outputs/apk/{debug,release}/*.apk
+          set -euo pipefail
+          python3 scripts/verify-apk-release-gates.py --profile studio --expected-version-name 1.1.0 \
+            app/build/outputs/mapping/release/mapping.txt app/build/outputs/apk/{debug,release}/*.apk
+          python3 scripts/verify-apk-release-gates.py --profile codex-full --expected-version-name 1.0.0 \
+            app-codex/build/outputs/mapping/fullRelease/mapping.txt app-codex/build/outputs/apk/full/{debug,release}/*.apk
+          python3 scripts/verify-apk-release-gates.py --profile codex-remote --expected-version-name 1.0.0 \
+            app-codex/build/outputs/mapping/remoteRelease/mapping.txt app-codex/build/outputs/apk/remote/{debug,release}/*.apk
 
       - name: Upload Debug & Release R8 verification artifacts
         uses: actions/upload-artifact@v4
@@ -97,6 +115,12 @@ jobs:
             app/build/outputs/apk/debug/*.apk
             app/build/outputs/apk/release/*.apk
             app/build/outputs/mapping/release/mapping.txt
+            app-codex/build/outputs/apk/full/debug/*.apk
+            app-codex/build/outputs/apk/full/release/*.apk
+            app-codex/build/outputs/apk/remote/debug/*.apk
+            app-codex/build/outputs/apk/remote/release/*.apk
+            app-codex/build/outputs/mapping/fullRelease/mapping.txt
+            app-codex/build/outputs/mapping/remoteRelease/mapping.txt
           if-no-files-found: error
           retention-days: 14
 

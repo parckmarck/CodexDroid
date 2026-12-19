@@ -44,9 +44,14 @@ rootProject.name = "AgyDroid"
 
 include(
     ":app",
+    ":app-codex",
     ":core:designsystem",
+    ":core:agent-api",
+    ":core:runtime-base",
     ":core:runtime",
+    ":core:runtime-agy",
     ":core:acp",
+    ":core:codex-rpc",
     ":core:mcp-host",
     ":core:device-control",
     ":feature:onboarding",

@@ -23,7 +23,7 @@ class InsufficientStorageException(
     val availableBytes: Long,
     val requiredBytes: Long,
 ) : IOException(
-    "Insufficient internal storage for Termux bootstrap: available=${availableBytes / (1024 * 1024)}MB, required=${requiredBytes / (1024 * 1024)}MB",
+    "Insufficient internal storage for local runtime: available=${availableBytes / (1024 * 1024)}MB, required=${requiredBytes / (1024 * 1024)}MB",
 )
 
 /**
@@ -36,6 +36,7 @@ class InsufficientStorageException(
  */
 class BootstrapInstaller(
     private val paths: RuntimePaths,
+    private val minimumFreeBytes: Long = MIN_FREE_SPACE_BYTES,
     private val availableBytesProvider: (File) -> Long = { dir ->
         dir.mkdirs()
         StatFs(dir.path).availableBytes
@@ -94,16 +95,20 @@ class BootstrapInstaller(
             openCaCertPem = openCaCertPem,
         )
 
+    fun requireFreeSpace(requiredBytes: Long = minimumFreeBytes) {
+        paths.filesDir.mkdirs()
+        val freeBytes = availableBytesProvider(paths.filesDir)
+        if (freeBytes < requiredBytes) {
+            throw InsufficientStorageException(availableBytes = freeBytes, requiredBytes = requiredBytes)
+        }
+    }
+
     private fun performAtomicInstall(
         bootstrapVersion: String,
         openBootstrapZip: () -> InputStream,
         openCaCertPem: (() -> InputStream)?,
     ): InstallSummary {
-        paths.filesDir.mkdirs()
-        val freeBytes = availableBytesProvider(paths.filesDir)
-        if (freeBytes < MIN_FREE_SPACE_BYTES) {
-            throw InsufficientStorageException(availableBytes = freeBytes, requiredBytes = MIN_FREE_SPACE_BYTES)
-        }
+        requireFreeSpace()
 
         val stagingDir = paths.usrStagingDir
         val oldDir = paths.usrOldDir

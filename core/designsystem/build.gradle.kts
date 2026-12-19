@@ -37,4 +37,6 @@ dependencies {
     api(libs.androidx.compose.ui)
     api(libs.androidx.compose.ui.graphics)
     api(libs.androidx.compose.material3)
+
+    testImplementation(libs.junit4)
 }

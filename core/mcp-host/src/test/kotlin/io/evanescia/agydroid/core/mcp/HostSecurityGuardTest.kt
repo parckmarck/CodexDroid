@@ -1,10 +1,42 @@
 package io.evanescia.agydroid.core.mcp
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HostSecurityGuardTest {
+    @Test
+    fun `host suffixes are protected without blocking similarly named applications`() {
+        val guard = HostSecurityGuard()
+        for (pkg in listOf("io.evanescia.agydroid.debug", "io.evanescia.codexdroid.debug",
+            "io.evanescia.codexdroid.remote.debug", "IO.EVANESCIA.CODEXDROID.BETA")) {
+            assertTrue(pkg, guard.isPackageBlocked(pkg))
+        }
+        assertFalse(guard.isPackageBlocked("io.evanescia.codexdroidtools"))
+    }
+
+    @Test
+    fun `clearing custom blocks cannot enable capture or input on any installed host`() {
+        val hosts = setOf("io.evanescia.agydroid", "io.evanescia.codexdroid", "io.evanescia.codexdroid.remote")
+        val guard = HostSecurityGuard(userBlockedPackages = hosts)
+        guard.setAuthorizationMode(HostSecurityGuard.AuthorizationMode.FULL_CONTROL)
+        guard.updateUserBlockedPackages(emptySet())
+        assertTrue(guard.userBlockedPackagesSnapshot().isEmpty())
+        val turn = guard.beginPromptTurn()
+        for (host in hosts) {
+            assertTrue(host in HostSecurityGuard.HARDCODED_PROTECTED_PACKAGES)
+            assertTrue(guard.isPackageBlocked(host))
+            for (tool in listOf(DeviceToolRegistry.TOOL_SCREENSHOT, DeviceToolRegistry.TOOL_UI_TREE, DeviceToolRegistry.TOOL_TAP)) {
+                val verdict = guard.verifyInFlightWindowState(tool, turn, listOf(host))
+                assertEquals("$tool on $host", "BLOCKED_PACKAGE", (verdict as HostSecurityGuard.GateVerdict.Denied).code)
+                assertTrue(verdict.reason.contains("device_launch_app"))
+            }
+        }
+        assertEquals(HostSecurityGuard.GateVerdict.Allowed,
+            guard.verifyInFlightWindowState(DeviceToolRegistry.TOOL_TAP, turn, listOf("com.android.chrome")))
+    }
+
     @Test
     fun `rejects requests when V2 authorization is disabled or foreground is protected`() {
         val guard = HostSecurityGuard(maxStepsPerTurn = 3)

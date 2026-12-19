@@ -2,6 +2,8 @@
 # Preserve Kotlinx Serialization models for ACP, MCP and runtime configuration
 -keepattributes *Annotation*, InnerClasses, EnclosingMethod, Signature
 -keep @kotlinx.serialization.Serializable class io.evanescia.agydroid.core.acp.protocol.** { *; }
+-keep @kotlinx.serialization.Serializable class io.evanescia.agydroid.core.agent.** { *; }
+-keep @kotlinx.serialization.Serializable class io.evanescia.agydroid.core.codex.** { *; }
 -keep @kotlinx.serialization.Serializable class io.evanescia.agydroid.core.mcp.** { *; }
 -keep @kotlinx.serialization.Serializable class io.evanescia.agydroid.core.runtime.** { *; }
 

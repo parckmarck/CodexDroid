@@ -51,14 +51,14 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.termux.terminal.TerminalSession
 import com.termux.view.TerminalView
 import com.termux.view.TerminalViewClient
-import io.evanescia.agydroid.core.acp.client.SessionRepository
+import io.evanescia.agydroid.core.agent.model.TurnPhase
 import io.evanescia.agydroid.core.designsystem.EvanesciaPalette
 import io.evanescia.agydroid.core.designsystem.EvanesciaScreenBackdrop
 import io.evanescia.agydroid.core.designsystem.FeiyingBladeButton
 import io.evanescia.agydroid.core.designsystem.FeiyingCard
 import io.evanescia.agydroid.core.designsystem.FeiyingOutlinedButton
 import io.evanescia.agydroid.core.designsystem.RulerTickDivider
-import io.evanescia.agydroid.core.runtime.RuntimeEnvManager
+import io.evanescia.agydroid.core.runtime.LocalRuntimeEnvManager
 
 private val ExtraKeyBladeShape = CutCornerShape(
     topStart = 7.dp,
@@ -69,13 +69,14 @@ private val ExtraKeyBladeShape = CutCornerShape(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun TerminalScreen(runtimeEnvManager: RuntimeEnvManager) {
+fun TerminalScreen(runtimeEnvManager: LocalRuntimeEnvManager) {
     val context = LocalContext.current
     val sessionManager = remember(runtimeEnvManager) {
         TerminalSessionManager.getOrCreate(context, runtimeEnvManager)
     }
     val termState by sessionManager.uiState.collectAsStateWithLifecycle()
-    val chatState by runtimeEnvManager.acpSessionController.repository.uiState.collectAsStateWithLifecycle()
+    val engine by runtimeEnvManager.hostFacade.engineOrchestrator.activeEngine.collectAsStateWithLifecycle()
+    val chatState by engine.state.collectAsStateWithLifecycle()
 
     var ctrlLatched by remember { mutableStateOf(false) }
     var altLatched by remember { mutableStateOf(false) }
@@ -188,7 +189,7 @@ fun TerminalScreen(runtimeEnvManager: RuntimeEnvManager) {
     }
 
     val activeTab = termState.activeTab
-    val isChatStreaming = chatState.turnPhase != SessionRepository.TurnPhase.IDLE
+    val isChatStreaming = chatState.turnPhase != TurnPhase.IDLE
 
     EvanesciaScreenBackdrop {
         Column(
@@ -269,7 +270,7 @@ fun TerminalScreen(runtimeEnvManager: RuntimeEnvManager) {
 
                     activeTab?.let { tab ->
                         Text(
-                            text = "终端 | 工作区：${tab.workspacePath} | 垫片防冲突：已启用 (shims/agy)",
+                            text = "${sessionManager.hostName} 终端 | 工作区：${tab.workspacePath} | 防冲突：${sessionManager.shimLabel}",
                             style = MaterialTheme.typography.labelSmall,
                             color = EvanesciaPalette.BlossomMutedText,
                         )
@@ -292,7 +293,7 @@ fun TerminalScreen(runtimeEnvManager: RuntimeEnvManager) {
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        text = "✦ 并发防冲突提醒：「对话」视图当前有正在流式执行的会话，请勿在终端同时修改同一历史对话；执行 agy update 将自动备份 agy.bak。",
+                        text = "${engine.kind.displayName} 正在执行任务，请勿在终端同时修改同一历史对话。",
                         style = MaterialTheme.typography.labelSmall,
                         color = EvanesciaPalette.OnArbiterGoldContainer,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),

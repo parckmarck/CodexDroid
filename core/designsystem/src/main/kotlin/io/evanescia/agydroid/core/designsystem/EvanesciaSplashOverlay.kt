@@ -83,6 +83,8 @@ private val SplashPetals = listOf(
 fun EvanesciaSplashOverlay(
     onFinished: () -> Unit,
     durationMs: Int = 2_100,
+    productName: String = "AgyDroid Studio",
+    subtitle: String = "Antigravity + Codex",
 ) {
     val emblemProgress = remember { Animatable(0f) }
     val slashProgress = remember { Animatable(0f) }
@@ -315,20 +317,20 @@ fun EvanesciaSplashOverlay(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
-                text = "AGYDROID",
+                text = "EVANESCIA",
                 color = EvanesciaPalette.ArbiterGold,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 2.2.sp,
             )
             Text(
-                text = "AgyDroid",
+                text = productName,
                 color = EvanesciaPalette.FrostText,
                 style = MaterialTheme.typography.headlineMedium,
             )
             Spacer(modifier = Modifier.height(2.dp))
             Text(
-                text = "Antigravity Android 客户端",
+                text = subtitle,
                 color = EvanesciaPalette.SakuraSoft,
                 style = MaterialTheme.typography.bodySmall,
                 letterSpacing = 0.8.sp,

@@ -15,12 +15,84 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 class ProotAndPathGuardTest {
+    @Test fun persistentProcessRequiresWorkingSetsid() {
+        val dir = Files.createTempDirectory("strict-setsid").toFile()
+        try {
+            val failure = runCatching {
+                ProcessGroupLauncher.startInNewProcessGroup(
+                    listOf("/bin/touch", "spawned"), System.getenv(), dir, emptyList(), requireDedicatedProcessGroup = true,
+                )
+            }.exceptionOrNull()
+            assertTrue(failure is IllegalStateException)
+            assertFalse(dir.resolve("spawned").exists())
+            val shared = runCatching {
+                ProcessGroupLauncher.startInNewProcessGroup(
+                    listOf("/bin/sleep", "5"), System.getenv(), dir, listOf(File("/usr/bin/env")),
+                    requireDedicatedProcessGroup = true,
+                )
+            }.exceptionOrNull()
+            assertTrue(shared is IllegalStateException)
+            val unconfirmed = runCatching {
+                ProcessGroupLauncher.startInNewProcessGroup(
+                    listOf("/bin/sleep", "5"), System.getenv(), dir, listOf(File("/bin/true")),
+                    requireDedicatedProcessGroup = true,
+                )
+            }.exceptionOrNull()
+            assertTrue(unconfirmed is IllegalStateException)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun exitedLeaderDoesNotHideSurvivingGroupMember() {
+        val dir = Files.createTempDirectory("orphan-group").toFile()
+        val group = ProcessGroupLauncher.startInNewProcessGroup(
+            listOf("/bin/sh", "-c", "trap '' TERM; sleep 30 </dev/null >/dev/null 2>&1 & echo $! > child; read line"),
+            System.getenv(), dir, requireDedicatedProcessGroup = true,
+        )
+        try {
+            group.process.outputStream.close()
+            assertTrue(group.waitFor(2_000))
+            val child = dir.resolve("child").readText().trim()
+            fun liveMember() = runCatching {
+                val fields = File("/proc/$child/stat").readText().substringAfterLast(") ").split(' ')
+                fields[2].toInt() == group.pid && fields[0] !in listOf("Z", "X")
+            }.getOrDefault(false)
+            assertTrue(liveMember())
+            group.terminateProcessGroup()
+            assertFalse(liveMember())
+        } finally {
+            group.terminateProcessGroup(0)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun processTerminationCannotSucceedWhileTheChildIsStillAlive() {
+        var alive = true
+        val process = object : Process() {
+            override fun getOutputStream() = java.io.ByteArrayOutputStream()
+            override fun getInputStream() = "".byteInputStream()
+            override fun getErrorStream() = "".byteInputStream()
+            override fun waitFor() = 0
+            override fun waitFor(timeout: Long, unit: java.util.concurrent.TimeUnit) = !alive
+            override fun exitValue() = if (alive) throw IllegalThreadStateException() else 0
+            override fun destroy() = Unit
+            override fun destroyForcibly(): Process = this
+            override fun isAlive() = alive
+        }
+        val group = ProcessGroupLauncher.ManagedProcessGroup(process, null, false)
+        repeat(2) { assertTrue(runCatching { group.terminateProcessGroup(0) }.exceptionOrNull() is IllegalStateException) }
+        alive = false
+        group.terminateProcessGroup()
+        assertFalse(group.isAlive())
+    }
+
     @Test
     fun `diagnostics display only the proot version and plain text network status`() {
         val banner = """|__|  |__|__\_____/\_____/\____| 5.1.107.102"""
-        assertEquals("5.1.107.102", RuntimeEnvManager.parseProotVersion(banner))
-        assertEquals("5.3.0", RuntimeEnvManager.parseProotVersion("PRoot version 5.3.0"))
-        assertEquals(null, RuntimeEnvManager.parseProotVersion("PRoot unavailable"))
+        assertEquals("5.1.107.102", LocalRuntimeEnvManager.parseProotVersion(banner))
+        assertEquals("5.3.0", LocalRuntimeEnvManager.parseProotVersion("PRoot version 5.3.0"))
+        assertEquals(null, LocalRuntimeEnvManager.parseProotVersion("PRoot unavailable"))
         val text = NetworkProbe.FourChannelReport(systemVpnActive = true).toPlainTextSummary()
         assertTrue(text.contains("已开启"))
         for (channel in "ABCD") assertTrue(text.contains("链路 $channel"))
@@ -30,7 +102,7 @@ class ProotAndPathGuardTest {
     @Test
     fun `bounded short command output drains the stream without retaining the whole log`() {
         val source = ByteArrayInputStream(ByteArray(100_000) { 'a'.code.toByte() })
-        assertEquals(65_536, RuntimeEnvManager.readBoundedCommandOutput(source).length)
+        assertEquals(65_536, LocalRuntimeEnvManager.readBoundedCommandOutput(source).length)
         assertEquals(0, source.available())
     }
 
@@ -69,7 +141,7 @@ class ProotAndPathGuardTest {
             assertEquals("127.0.0.1,localhost,::1", invocation.environment["NO_PROXY"])
             assertEquals("43210", invocation.environment["AGY_OAUTH_BRIDGE_PORT"])
 
-            val resolv = RuntimeEnvManager.buildResolvConfContent(listOf("192.168.1.1", "fe80::1%wlan0"))
+            val resolv = LocalRuntimeEnvManager.buildResolvConfContent(listOf("192.168.1.1", "fe80::1%wlan0"))
             assertTrue(resolv.contains("nameserver 192.168.1.1"))
             assertFalse("Link-local scoped IPv6 with %iface must be filtered", resolv.contains("%wlan0"))
             assertTrue(resolv.contains("nameserver 8.8.8.8"))
@@ -226,7 +298,7 @@ class ProotAndPathGuardTest {
                 val paths = RuntimePaths.fromAppDataDir(tempAppRoot, jniDir.absolutePath)
                 val installer = BootstrapInstaller(paths, availableBytesProvider = { 4096L * 1024L * 1024L })
                 val summary = installer.installIfNeeded(
-                    bootstrapVersion = RuntimeEnvManager.LOCKED_BOOTSTRAP_VERSION,
+                    bootstrapVersion = LocalRuntimeEnvManager.LOCKED_BOOTSTRAP_VERSION,
                     openBootstrapZip = { realBootstrap.inputStream() },
                     openCaCertPem = realCaCert.takeIf { it.isFile }?.let { cert -> { cert.inputStream() } },
                 )

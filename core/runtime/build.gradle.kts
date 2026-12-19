@@ -6,6 +6,7 @@ plugins {
 
 android {
     namespace = "io.evanescia.agydroid.core.runtime"
+    sourceSets.getByName("test").java.srcDir("src/sharedTest/kotlin")
     compileSdk = libs.versions.compileSdk.get().toInt()
 
     defaultConfig {
@@ -29,14 +30,14 @@ android {
 }
 
 dependencies {
-    api(project(":core:acp"))
+    api(project(":core:agent-api"))
+    api(project(":core:runtime-base"))
+    api(project(":core:codex-rpc"))
     api(project(":core:mcp-host"))
     api(project(":core:device-control"))
     implementation(libs.androidx.core.ktx)
-    implementation(libs.androidx.security.crypto)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
-    api(libs.okhttp)
     implementation(libs.ktor.server.core)
     implementation(libs.ktor.server.cio)
 

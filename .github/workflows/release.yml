@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+      - "codex-v*"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -17,9 +18,9 @@ permissions:
 
 jobs:
   release:
-    name: Verify Locked Assets, Sign APK & Archive GPL Sources
+    name: Verify Locked Assets, Sign APKs & Archive GPL Sources
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
@@ -27,14 +28,21 @@ jobs:
 
       - name: Verify script syntax and non-bundling compliance
         run: |
-          set -eu
-          for script in gradlew scripts/*.sh app/src/main/assets/shims/*; do sh -n "$script"; done
+          set -euo pipefail
+          for script in gradlew scripts/*.sh app/src/main/assets/shims/* app-codex/src/full/assets/shims/*; do sh -n "$script"; done
           PYTHONPYCACHEPREFIX="$RUNNER_TEMP/pycache" python3 -m py_compile scripts/*.py
-          set -o pipefail
           git ls-files -z | python3 scripts/verify-apk-release-gates.py --check-tracked-files
           python3 -B -m unittest discover -s scripts -p 'test_release_gates.py'
-          if [ -f "app/src/main/assets/agy" ] || [ -f "app/src/main/assets/bin/agy" ]; then
-            echo "FATAL: Proprietary agy binary detected in assets. Aborting release." >&2
+          for assets in app/src/main/assets app-codex/src/full/assets app-codex/src/remote/assets; do
+            for binary in agy bin/agy antigravity bin/antigravity codex bin/codex codex-code-mode-host bin/codex-code-mode-host; do
+              if [ -e "$assets/$binary" ] || [ -L "$assets/$binary" ]; then
+                echo "Forbidden CLI binary: $assets/$binary" >&2
+                exit 1
+              fi
+            done
+          done
+          if [ -e app-codex/src/full/assets/shims/agy ] || [ -L app-codex/src/full/assets/shims/agy ]; then
+            echo "CodexDroid Full must not contain the agy shim." >&2
             exit 1
           fi
 
@@ -101,7 +109,7 @@ jobs:
           fi
 
       - name: Run all module JVM unit tests
-        run: ./gradlew testDebugUnitTest
+        run: ./gradlew testDebugUnitTest :app-codex:testFullDebugUnitTest :app-codex:testRemoteDebugUnitTest
 
       - name: Run Lint, Debug and signed Release build gates
         env:
@@ -110,14 +118,37 @@ jobs:
           SIGNING_KEY_ALIAS: ${{ steps.signing.outputs.mode == 'prod' && secrets.RELEASE_KEY_ALIAS || 'dryrun' }}
           SIGNING_KEY_PASSWORD: ${{ steps.signing.outputs.mode == 'prod' && secrets.RELEASE_KEY_PASSWORD || steps.signing.outputs.temporary_password }}
         run: |
-          ./gradlew lintRelease assembleDebug assembleRelease :app:compileDebugAndroidTestKotlin
-          version_args=(--expected-version-name 1.0.0)
+          ./gradlew lintRelease :app-codex:lintFullRelease :app-codex:lintRemoteRelease \
+            :app:assembleDebug :app:assembleRelease \
+            :app-codex:assembleFullDebug :app-codex:assembleFullRelease \
+            :app-codex:assembleRemoteDebug :app-codex:assembleRemoteRelease \
+            :app:compileDebugAndroidTestKotlin
+
+      - name: Verify APK inventory, serializers and R8 entry points
+        id: verified_versions
+        run: |
+          set -euo pipefail
+          studio_version=1.1.0
+          codex_version=1.0.0
           if [ "$GITHUB_EVENT_NAME" = "push" ]; then
-            version_args=(--expected-version-name "${GITHUB_REF_NAME#v}")
+            case "$GITHUB_REF_NAME" in
+              v*) studio_version="${GITHUB_REF_NAME#v}" ;;
+              codex-v*) codex_version="${GITHUB_REF_NAME#codex-v}" ;;
+              *) echo "Unsupported release tag: $GITHUB_REF_NAME" >&2; exit 1 ;;
+            esac
           fi
-          python3 scripts/verify-apk-release-gates.py "${version_args[@]}" app/build/outputs/mapping/release/mapping.txt app/build/outputs/apk/{debug,release}/*.apk
+          python3 scripts/verify-apk-release-gates.py --profile studio --expected-version-name "$studio_version" \
+            app/build/outputs/mapping/release/mapping.txt app/build/outputs/apk/{debug,release}/*.apk
+          python3 scripts/verify-apk-release-gates.py --profile codex-full --expected-version-name "$codex_version" \
+            app-codex/build/outputs/mapping/fullRelease/mapping.txt app-codex/build/outputs/apk/full/{debug,release}/*.apk
+          python3 scripts/verify-apk-release-gates.py --profile codex-remote --expected-version-name "$codex_version" \
+            app-codex/build/outputs/mapping/remoteRelease/mapping.txt app-codex/build/outputs/apk/remote/{debug,release}/*.apk
+          printf 'studio_version=%s\ncodex_version=%s\n' "$studio_version" "$codex_version" >> "$GITHUB_OUTPUT"
 
       - name: Assemble release bundle and SHA256SUMS
+        env:
+          studio_version: ${{ steps.verified_versions.outputs.studio_version }}
+          codex_version: ${{ steps.verified_versions.outputs.codex_version }}
         run: |
           set -eu
           VERSION_LABEL="dry-run"
@@ -127,10 +158,14 @@ jobs:
           DIST_DIR="$GITHUB_WORKSPACE/dist"
           mkdir -p "$DIST_DIR"
 
-          cp -f app/build/outputs/apk/release/app-release.apk \
-            "$DIST_DIR/AgyDroid-${VERSION_LABEL}-arm64-v8a-release.apk"
-          cp -f app/build/outputs/apk/debug/app-debug.apk \
-            "$DIST_DIR/AgyDroid-${VERSION_LABEL}-arm64-v8a-debug.apk"
+          for build_type in release debug; do
+            cp -f "app/build/outputs/apk/$build_type/app-$build_type.apk" \
+              "$DIST_DIR/AgyDroid-Studio-${studio_version}-arm64-v8a-$build_type.apk"
+            cp -f "app-codex/build/outputs/apk/full/$build_type/app-codex-full-$build_type.apk" \
+              "$DIST_DIR/CodexDroid-${codex_version}-arm64-v8a-$build_type.apk"
+            cp -f "app-codex/build/outputs/apk/remote/$build_type/app-codex-remote-$build_type.apk" \
+              "$DIST_DIR/CodexDroid-Remote-${codex_version}-universal-$build_type.apk"
+          done
           cp -f docs/THIRD_PARTY_NOTICES.md "$DIST_DIR/THIRD_PARTY_NOTICES.md"
           cp -f LICENSE "$DIST_DIR/LICENSE"
           cp -f release-artifacts/gpl-sources/GPL_SOURCE_MANIFEST.md "$DIST_DIR/GPL_SOURCE_MANIFEST.md"
@@ -153,7 +188,7 @@ jobs:
           retention-days: 30
 
       - name: Publish GitHub Release
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/codex-v'))
         uses: softprops/action-gh-release@v2
         with:
           body_path: dist/GPL_SOURCE_MANIFEST.md

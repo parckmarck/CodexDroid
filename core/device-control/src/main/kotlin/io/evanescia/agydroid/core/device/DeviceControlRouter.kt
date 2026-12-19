@@ -9,6 +9,18 @@ import io.evanescia.agydroid.core.device.driver.RootDriver
 import io.evanescia.agydroid.core.device.driver.ShellCommandDriver
 import io.evanescia.agydroid.core.device.driver.ShizukuDriver
 import io.evanescia.agydroid.core.device.service.AgyAccessibilityService
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+
+private val haltWorkers = ThreadPoolExecutor(0, 6, 30, TimeUnit.SECONDS, SynchronousQueue()) { task ->
+    Thread(task, "device-halt").apply { isDaemon = true }
+}
 
 /**
  * Selects the highest-priority available V2 device control backend:
@@ -60,7 +72,7 @@ class DeviceControlRouter(
             DeviceController.BackendCapability.UNAVAILABLE ->
                 when {
                     accessibilityEnabled && !accessibilityServiceConnected ->
-                        "系统无障碍开关已开启，但服务尚未连接。请在无障碍设置中关闭后重新开启 AgyDroid 服务。"
+                        "系统无障碍开关已开启，但服务尚未连接。请在无障碍设置中关闭后重新开启本应用的设备控制助手。"
                     rootProbeState == RootProbeState.NOT_PROBED_PASSIVE ->
                         "尚未激活可用驱动（Shizuku 未授权；为避免后台误弹 Root 提示，可在开启 V2 后手动点击检测 Root）"
                     else ->
@@ -206,6 +218,31 @@ class DeviceControlRouter(
 
     suspend fun cancelAllActiveDriverOperations(): List<String> =
         collectCancelFailures(initializedControllersSnapshot()) { it.cancelActiveOperations() }
+
+    suspend fun cancelDriversForHalt(timeoutMs: Long): List<String> {
+        // Binder calls may ignore interruption. Never queue stale kills behind a stuck worker.
+        val results = initializedControllersSnapshot().map { controller ->
+            val result = CompletableDeferred<List<String>>()
+            try {
+                haltWorkers.execute {
+                    val drivers = listOf(controller)
+                    val failures = collectCancelFailures(drivers) {
+                        if (it is ShellCommandDriver) it.killAllActiveProcesses()
+                    }
+                    if (result.isActive) result.complete(failures + collectCancelFailures(drivers) {
+                        runBlocking { it.cancelActiveOperations() }
+                    })
+                }
+            } catch (_: RejectedExecutionException) {
+                result.complete(listOf("Driver cancellation workers busy"))
+            }
+            result
+        }
+        return withTimeoutOrNull(timeoutMs) { results.awaitAll().flatten() } ?: run {
+            results.forEach { it.cancel() }
+            listOf("Driver cancellation timeout after ${timeoutMs}ms")
+        }
+    }
 
     fun abortAccessibilityOperationsSync(): List<String> =
         collectCancelFailures(initializedControllersSnapshot()) {

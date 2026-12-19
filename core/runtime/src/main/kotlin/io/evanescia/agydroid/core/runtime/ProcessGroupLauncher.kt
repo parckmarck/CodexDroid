@@ -1,5 +1,6 @@
 package io.evanescia.agydroid.core.runtime
 
+import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import java.io.File
@@ -16,8 +17,10 @@ object ProcessGroupLauncher {
         val process: Process,
         val pid: Int?,
         val dedicatedProcessGroup: Boolean,
+        private val requireDedicatedProcessGroup: Boolean = false,
     ) {
-        private val terminationStarted = java.util.concurrent.atomic.AtomicBoolean()
+        private var terminated = false
+        private val descendants = linkedSetOf<Int>()
         fun isAlive(): Boolean = process.isAlive
 
         fun waitFor(timeoutMs: Long): Boolean =
@@ -26,41 +29,37 @@ object ProcessGroupLauncher {
         /**
          * Terminates all descendants and the `-pgid` process group safely.
          */
-        fun terminateProcessGroup(gracePeriodMs: Long = 150L) {
-            if (!terminationStarted.compareAndSet(false, true)) return
-
-            val rootPid = pid
-            val descendants = if (rootPid != null && rootPid > 1) {
-                collectDescendantPidsBottomUp(rootPid)
-            } else {
-                emptyList()
-            }
+        @Synchronized fun terminateProcessGroup(gracePeriodMs: Long = 150L) {
+            if (terminated) return
 
             val hostPid = queryHostPid()
-            val safePgid = rootPid?.takeIf { candidate ->
-                dedicatedProcessGroup && candidate > 1 && (hostPid == null || candidate != hostPid)
+            val rootPid = pid?.takeIf { it > 1 && it != hostPid }
+            val safePgid = rootPid?.takeIf { dedicatedProcessGroup && it != hostPid?.let(::stat)?.group }
+            check(safePgid != null || !requireDedicatedProcessGroup) { "No safe dedicated process group" }
+
+            fun collect() {
+                if (rootPid != null) descendants += collectDescendantPidsBottomUp(rootPid)
+                descendants.remove(hostPid)
             }
 
+            collect()
             if (gracePeriodMs > 0L) {
-                runCatching { process.outputStream.close() }
-                if (safePgid != null) sendPosixSignalToProcessGroup(pgid = safePgid, forceKill = false)
-                runCatching { process.destroy() }
+                if (safePgid != null) signal(-safePgid, 15) else runCatching { process.destroy() }
                 runCatching { process.waitFor(gracePeriodMs, TimeUnit.MILLISECONDS) }
+                collect()
             }
 
-            if (safePgid != null) {
-                sendPosixSignalToProcessGroup(pgid = safePgid, forceKill = true)
+            if (safePgid != null) signal(-safePgid, 9)
+            descendants.forEach { signal(it, 9) }
+            if (process.isAlive) runCatching { process.destroyForcibly() }
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1)
+            while (process.isAlive || (safePgid != null && groupAlive(safePgid)) ||
+                descendants.any { stat(it)?.live ?: signal(it, 0) }
+            ) {
+                check(System.nanoTime() < deadline) { "Agent process group did not exit after SIGKILL" }
+                Thread.sleep(15)
             }
-            // Also sweep any discovered /proc descendants bottom-up
-            for (childPid in descendants) {
-                if (hostPid == null || childPid != hostPid) {
-                    sendPosixSignalToPid(childPid, forceKill = true)
-                }
-            }
-            if (process.isAlive) {
-                runCatching { process.destroyForcibly() }
-                runCatching { process.waitFor(300, TimeUnit.MILLISECONDS) }
-            }
+            terminated = true
         }
     }
 
@@ -69,11 +68,13 @@ object ProcessGroupLauncher {
         environment: Map<String, String>,
         workingDir: File,
         setsidBinaryCandidates: List<File> = defaultSetsidCandidates(),
+        requireDedicatedProcessGroup: Boolean = false,
     ): ManagedProcessGroup {
         require(command.isNotEmpty()) { "Command must not be empty" }
         workingDir.mkdirs()
 
         val setsidBin = setsidBinaryCandidates.firstOrNull { it.isFile && it.canExecute() }
+        check(!requireDedicatedProcessGroup || setsidBin != null) { "An executable setsid is required" }
         val finalCommand = if (setsidBin != null && command.first() != setsidBin.path) {
             buildList(command.size + 1) {
                 add(setsidBin.path)
@@ -88,12 +89,52 @@ object ProcessGroupLauncher {
         pb.environment().putAll(environment)
         val process = pb.start()
         val childPid = extractProcessPid(process)
+        val dedicated = setsidBin != null && childPid != null && childPid > 1 && childPid != queryHostPid()
+        if (requireDedicatedProcessGroup) {
+            try {
+                check(dedicated && isolated(checkNotNull(childPid), process)) { "Failed to isolate agent process group" }
+            } catch (failure: Exception) {
+                ManagedProcessGroup(process, childPid, dedicated).terminateProcessGroup(0)
+                throw IllegalStateException("Failed to isolate agent process group", failure)
+            }
+        }
 
         return ManagedProcessGroup(
             process = process,
             pid = childPid,
-            dedicatedProcessGroup = setsidBin != null && childPid != null && childPid > 1,
+            dedicatedProcessGroup = dedicated,
+            requireDedicatedProcessGroup = requireDedicatedProcessGroup,
         )
+    }
+
+    private data class Stat(val group: Int, val live: Boolean)
+
+    private fun stat(pid: Int): Stat? = runCatching {
+        val fields = File("/proc/$pid/stat").readText().substringAfterLast(") ").split(' ', limit = 4)
+        Stat(fields[2].toInt(), fields[0] != "Z" && fields[0] != "X")
+    }.getOrNull()
+
+    private fun isolated(pid: Int, process: Process): Boolean {
+        if (queryHostPid()?.let(::stat)?.group == pid) return false
+        // ProcessBuilder returns after exec(setsid), before setsid has necessarily run.
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500)
+        while (process.isAlive && System.nanoTime() < deadline) {
+            if (stat(pid)?.group == pid) return true
+            Thread.sleep(2)
+        }
+        return false
+    }
+
+    private fun groupAlive(pgid: Int): Boolean {
+        if (!signal(-pgid, 0)) return false
+        var zombies = false
+        for (entry in File("/proc").list().orEmpty()) {
+            val member = stat(entry.toIntOrNull() ?: continue) ?: continue
+            if (member.group != pgid) continue
+            if (member.live) return true
+            zombies = true
+        }
+        return !zombies
     }
 
     internal fun extractProcessPid(process: Process): Int? {
@@ -158,44 +199,21 @@ object ProcessGroupLauncher {
         return result
     }
 
-    private fun sendPosixSignalToProcessGroup(pgid: Int, forceKill: Boolean) {
-        if (pgid <= 1) return
-        val androidKilled = runCatching {
-            val sig = if (forceKill) OsConstants.SIGKILL else OsConstants.SIGTERM
-            Os.kill(-pgid, sig)
-            true
-        }.getOrDefault(false)
-
-        if (!androidKilled) {
-            val sigFlag = if (forceKill) "-KILL" else "-TERM"
-            val killBin = listOf("/system/bin/kill", "/bin/kill", "/usr/bin/kill")
-                .firstOrNull { File(it).canExecute() } ?: return
-            runCatching {
-                ProcessBuilder(killBin, sigFlag, "--", "-$pgid")
-                    .start()
-                    .waitFor(500L, TimeUnit.MILLISECONDS)
+    private fun signal(target: Int, signal: Int): Boolean {
+        try {
+            if (Os.getpid() > 0) {
+                Os.kill(target, signal)
+                return true
             }
+        } catch (error: ErrnoException) {
+            return error.errno != OsConstants.ESRCH
+        } catch (_: RuntimeException) {
+            // Android stubs on the host JVM.
         }
-    }
-
-    private fun sendPosixSignalToPid(pid: Int, forceKill: Boolean) {
-        if (pid <= 1) return
-        val androidKilled = runCatching {
-            val sig = if (forceKill) OsConstants.SIGKILL else OsConstants.SIGTERM
-            Os.kill(pid, sig)
-            true
-        }.getOrDefault(false)
-
-        if (!androidKilled) {
-            val sigFlag = if (forceKill) "-KILL" else "-TERM"
-            val killBin = listOf("/system/bin/kill", "/bin/kill", "/usr/bin/kill")
-                .firstOrNull { File(it).canExecute() } ?: return
-            runCatching {
-                ProcessBuilder(killBin, sigFlag, pid.toString())
-                    .start()
-                    .waitFor(500L, TimeUnit.MILLISECONDS)
-            }
-        }
+        val kill = listOf("/system/bin/kill", "/bin/kill", "/usr/bin/kill")
+            .firstOrNull { File(it).canExecute() } ?: return true
+        val probe = ProcessBuilder(kill, "-$signal", "--", target.toString()).start()
+        return !probe.waitFor(100, TimeUnit.MILLISECONDS) || probe.exitValue() == 0
     }
 
     private fun defaultSetsidCandidates(): List<File> = listOf(

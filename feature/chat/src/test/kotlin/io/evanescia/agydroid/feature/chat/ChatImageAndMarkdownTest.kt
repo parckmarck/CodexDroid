@@ -1,12 +1,58 @@
 package io.evanescia.agydroid.feature.chat
 
-import io.evanescia.agydroid.core.acp.protocol.PlanEntryItem
+import io.evanescia.agydroid.core.agent.model.ImageAttachmentPayload
+import io.evanescia.agydroid.core.agent.model.PlanStepItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChatImageAndMarkdownTest {
+    @Test
+    fun failedSendRestoresDraftWithoutOverwritingNewTypingOrDuplicatingImages() {
+        val image = ImageAttachmentPayload("a.png", "image/png", 1, 1, 1, "YQ==")
+        val pending = mutableListOf<ImageAttachmentPayload>()
+        val snapshot = listOf(image)
+        assertEquals("original", restoreFailedDraft(" ", pending, "original", snapshot))
+        assertEquals(snapshot, pending)
+        val next = image.copy(fileName = "b.png")
+        pending.add(next)
+        assertEquals("new text", restoreFailedDraft("new text", pending, "original", snapshot))
+        assertEquals(listOf(image, next), pending)
+    }
+
+    @Test
+    fun clipboardBoundaryUsesBytesAndBothFallbacksExportTheExactSource() {
+        val limit = "é".repeat(MAX_CLIPBOARD_UTF8_BYTES / 2)
+        val over = limit + "\n"
+        assertTrue(!exceedsClipboardLimit(limit))
+        assertTrue(exceedsClipboardLimit(over))
+        assertEquals("已复制", copyOrExport(limit, { assertEquals(limit, it) }, { error("unexpected export") }))
+        var exported: String? = null
+        assertEquals("内容过长，已打开导出", copyOrExport(over, { error("unexpected clipboard") }, { exported = it; true }))
+        assertEquals(over, exported)
+        assertEquals("复制失败，已打开导出", copyOrExport(limit, { throw RuntimeException() }, { exported = it; true }))
+        assertEquals(limit, exported)
+        assertEquals("导出失败", copyOrExport(over, {}, { false }))
+    }
+
+    @Test
+    fun longerFenceKeepsInnerBlocksAndInfoStrings() {
+        val body = "```kt\n  example()\n```\n````not-a-close"
+        val blocks = MarkdownBlockParser.parse("````md\n$body\n`````  \nend").blocks
+        assertEquals(MarkdownBlockParser.Block.CodeBlock("md", body), blocks.first())
+        assertEquals(MarkdownBlockParser.Block.Paragraph("end"), blocks.last())
+        assertEquals("● now", planText(listOf(PlanStepItem("now", status = "inProgress"))))
+    }
+
+    @Test
+    fun multiSelectionTogglesIndependentlyAndSingleSelectionReplaces() {
+        val both = toggleAnswer(listOf("A"), "B", true)
+        assertEquals(listOf("A", "B"), both)
+        assertEquals(listOf("B"), toggleAnswer(both, "A", true))
+        assertEquals(listOf("B"), toggleAnswer(listOf("A"), "B", false))
+    }
+
     @Test
     fun `copy preserves source markdown and excludes blank payloads`() {
         val reply = "# 标题\r\n**段落**\r\n- 列表\r\n> 引用\r\n```kt\r\n  x()\r\n\r\n```"
@@ -22,9 +68,9 @@ class ChatImageAndMarkdownTest {
     @Test
     fun `plan copies the displayed status and content without controls`() {
         assertEquals("✓ A\n● B\n○ C", planText(listOf(
-            PlanEntryItem("A", status = "completed"), PlanEntryItem("B", status = "in_progress"), PlanEntryItem("C"),
+            PlanStepItem("A", status = "completed"), PlanStepItem("B", status = "in_progress"), PlanStepItem("C"),
         )))
-        assertNull(copyableText(planText(listOf(PlanEntryItem(" ")))))
+        assertNull(copyableText(planText(listOf(PlanStepItem(" ")))))
     }
 
     @Test

@@ -218,7 +218,7 @@ class ShizukuDriver(
             if (!isShizukuReadyAndGranted()) {
                 throw DeviceControlException(
                     errorCode = "SHIZUKU_NOT_READY",
-                    message = "Shizuku service is not running or permission has not been granted to AgyDroid",
+                    message = "Shizuku service is not running or permission has not been granted to $appPackageName",
                 )
             }
 

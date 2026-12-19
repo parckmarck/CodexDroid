@@ -17,6 +17,7 @@ import io.evanescia.agydroid.app.navigation.AppNavGraph
 import io.evanescia.agydroid.app.service.AgySessionService
 import io.evanescia.agydroid.core.designsystem.EvanesciaSplashOverlay
 import io.evanescia.agydroid.core.designsystem.EvanesciaTheme
+import io.evanescia.agydroid.feature.terminal.TerminalScreen
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -35,7 +36,10 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                 ) {
                     Box(modifier = Modifier.fillMaxSize()) {
-                        AppNavGraph(runtimeEnvManager = app.runtimeEnvManager)
+                        AppNavGraph(
+                            hostFacade = app.hostFacade,
+                            terminalContent = { TerminalScreen(runtimeEnvManager = app.runtimeEnvManager) },
+                        )
 
                         if (showSplash) {
                             EvanesciaSplashOverlay(
@@ -50,9 +54,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        val app = application as AgyDroidApp
+        val hostFacade = (application as AgyDroidApp).hostFacade
         lifecycleScope.launch {
-            app.runtimeEnvManager.authManager.onHostActivityResumed()
+            hostFacade.authFor(hostFacade.engineOrchestrator.activeEngine.value.kind).onHostActivityResumed()
         }
     }
 }

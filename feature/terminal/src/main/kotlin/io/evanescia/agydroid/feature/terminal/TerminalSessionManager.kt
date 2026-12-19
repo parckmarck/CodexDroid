@@ -12,9 +12,9 @@ import android.util.Log
 import com.termux.terminal.TerminalSession
 import com.termux.terminal.TerminalSessionClient
 import com.termux.view.TerminalView
-import io.evanescia.agydroid.core.runtime.AgyAuthManager
+import io.evanescia.agydroid.core.agent.model.ProductProfile
 import io.evanescia.agydroid.core.runtime.ElfAlignmentInspector
-import io.evanescia.agydroid.core.runtime.RuntimeEnvManager
+import io.evanescia.agydroid.core.runtime.LocalRuntimeEnvManager
 import io.evanescia.agydroid.core.runtime.SensitiveLogSanitizer
 import io.evanescia.agydroid.core.runtime.StorageWorkspaceHelper
 import java.io.File
@@ -37,14 +37,18 @@ import java.util.WeakHashMap
  * Compose bottom-navigation switches (`Chat` <-> `Terminal` <-> `Settings`).
  *
  * - On native `arm64-v8a` devices: spawns non-root `proot` + `/data/data/com.termux/files/usr/bin/bash -l`
- *   with `PATH` prioritizing `files/shims` (`shims/agy` concurrent session warning & `agy update` backup).
+ *   with `PATH` prioritizing the host's conflict and rollback shims.
  * - On non-`arm64-v8a` emulators (`x86_64`): surfaces an architecture notice and spawns `/system/bin/sh`
  *   with `files/shims` in `PATH` (or degrades cleanly if PTY JNI cannot load under translation).
  */
 class TerminalSessionManager private constructor(
     private val appContext: Context,
-    private val runtimeEnvManager: RuntimeEnvManager,
+    private val runtimeEnvManager: LocalRuntimeEnvManager,
 ) {
+    private val studio = runtimeEnvManager.profile == ProductProfile.STUDIO_DUAL_ENGINE
+    internal val hostName = if (studio) "AgyDroid Studio" else "CodexDroid"
+    internal val shimLabel = if (studio) "shims/agy + shims/codex" else "shims/codex"
+
     data class ManagedTab(
         val id: String,
         val index: Int,
@@ -97,12 +101,18 @@ class TerminalSessionManager private constructor(
         createNewSessionTab()
     }
 
-    fun createNewSessionTab() {
+    fun createNewSessionTab() = startSession(replaceTabId = null)
+
+    fun restartActiveTab() = startSession(replaceTabId = _uiState.value.activeTab?.id)
+
+    private fun startSession(replaceTabId: String?) {
         scope.launch {
             mutex.withLock {
-                if (_uiState.value.tabs.size >= MAX_CONCURRENT_TABS) {
-                    return@withLock
+                val tabs = _uiState.value.tabs
+                val index = replaceTabId?.let { id ->
+                    tabs.indexOfFirst { it.id == id }.takeIf { it >= 0 } ?: return@withLock
                 }
+                if (index == null && tabs.size >= MAX_CONCURRENT_TABS) return@withLock
                 _uiState.value = _uiState.value.copy(initializing = true, fatalPtyError = null)
 
                 val pageSize = runCatching { Os.sysconf(OsConstants._SC_PAGESIZE) }.getOrDefault(4096L)
@@ -120,8 +130,6 @@ class TerminalSessionManager private constructor(
                 if (alignmentBlockReason != null) {
                     Log.w(TAG, alignmentBlockReason)
                     _uiState.value = _uiState.value.copy(
-                        tabs = emptyList(),
-                        activeTabId = null,
                         initializing = false,
                         isNativePtyCompatible = false,
                         fatalPtyError = alignmentBlockReason,
@@ -147,15 +155,19 @@ class TerminalSessionManager private constructor(
 
                 createdResult.fold(
                     onSuccess = { newTab ->
-                        val updatedTabs = _uiState.value.tabs + newTab
+                        val current = _uiState.value
+                        val updatedTabs = installTerminalTab(current.tabs, index, newTab) {
+                            terminateTerminalSessionSafely(it.session)
+                        }
                         val archNotice = if (!newTab.isProotArm64) {
-                            "当前宿主主架构为 $primaryAbi（非 arm64-v8a）：已降级为系统 /system/bin/sh 诊断终端（仍挂载 shims/agy 防冲突垫片）；完整 proot + apt/pkg 环境需在 ARM64 真机运行。"
+                            "当前宿主主架构为 $primaryAbi（非 arm64-v8a）：已降级为系统 /system/bin/sh 诊断终端（仍挂载 $shimLabel 防冲突垫片）；完整 proot + apt/pkg 环境需在 ARM64 真机运行。"
                         } else {
                             null
                         }
                         _uiState.value = _uiState.value.copy(
                             tabs = updatedTabs,
-                            activeTabId = newTab.id,
+                            activeTabId = if (index == null || current.activeTabId == replaceTabId) newTab.id
+                                else current.activeTabId,
                             initializing = false,
                             isNativePtyCompatible = true,
                             hostArchitectureNotice = archNotice,
@@ -188,17 +200,8 @@ class TerminalSessionManager private constructor(
         }
     }
 
-    fun restartActiveTab() {
-        val active = _uiState.value.activeTab ?: run {
-            createNewSessionTab()
-            return
-        }
-        closeTab(active.id, autoCreateIfEmpty = true)
-    }
-
-    fun closeTab(tabId: String, autoCreateIfEmpty: Boolean = false) {
+    fun closeTab(tabId: String) {
         scope.launch {
-            var shouldCreateFresh = false
             mutex.withLock {
                 val target = _uiState.value.tabs.firstOrNull { it.id == tabId } ?: return@withLock
                 terminateTerminalSessionSafely(target.session)
@@ -212,10 +215,6 @@ class TerminalSessionManager private constructor(
                     tabs = remaining,
                     activeTabId = nextActive,
                 )
-                shouldCreateFresh = autoCreateIfEmpty && remaining.isEmpty()
-            }
-            if (shouldCreateFresh) {
-                createNewSessionTab()
             }
         }
     }
@@ -256,16 +255,7 @@ class TerminalSessionManager private constructor(
             paths = runtimeEnvManager.paths,
             secretStore = secretStore,
         )
-        val sessionEnv = runtimeEnvManager.authManager.resolveEffectiveSessionEnv()
-        val invocation = runtimeEnvManager.commandBuilder.buildShellSessionCommand(
-            workspaceDir = workspaceDir,
-            mountSdcard = mountSdcard,
-            httpProxy = secretStore.httpProxyUrl,
-            geminiApiKey = sessionEnv.geminiApiKey,
-            googleGeminiBaseUrl = sessionEnv.googleGeminiBaseUrl,
-            preferredModel = sessionEnv.preferredCliModel,
-            preferredEffort = sessionEnv.preferredCliEffort,
-        )
+        val invocation = runtimeEnvManager.terminalInvocation(workspaceDir, mountSdcard)
         val idx = nextTabCounter++
         val tabId = "term_tab_$idx"
         val client = createSessionClient(tabId)
@@ -295,7 +285,7 @@ class TerminalSessionManager private constructor(
     private fun createFallbackSystemShSession(primaryAbi: String): ManagedTab {
         val paths = runtimeEnvManager.paths
         val workspaceDir = paths.defaultWorkspaceDir.apply { mkdirs() }
-        runtimeEnvManager.authManager.resolveEffectiveSessionEnv()
+        runtimeEnvManager.prepareTerminalSession()
         val idx = nextTabCounter++
         val tabId = "term_tab_$idx"
         val client = createSessionClient(tabId)
@@ -306,7 +296,7 @@ class TerminalSessionManager private constructor(
             "PATH=${paths.shimsDir.path}:/system/bin",
             "TERM=xterm-256color",
             "LANG=C.UTF-8",
-            "PS1=[agydroid-$primaryAbi]$ ",
+            "PS1=[$hostName-$primaryAbi]$ ",
         )
         val session = TerminalSession(
             shPath,
@@ -376,7 +366,7 @@ class TerminalSessionManager private constructor(
             override fun onCopyTextToClipboard(session: TerminalSession, text: String?) {
                 if (text.isNullOrEmpty()) return
                 val cm = appContext.getSystemService(ClipboardManager::class.java) ?: return
-                cm.setPrimaryClip(ClipData.newPlainText("AgyDroid Terminal", text))
+                cm.setPrimaryClip(ClipData.newPlainText("$hostName Terminal", text))
             }
 
             override fun onPasteTextFromClipboard(session: TerminalSession?) {
@@ -422,11 +412,11 @@ class TerminalSessionManager private constructor(
     }
 
     companion object {
-        private const val TAG = "AgyTerminal"
+        private const val TAG = "HostTerminal"
         const val MAX_CONCURRENT_TABS = 4
         private const val DEFAULT_TRANSCRIPT_ROWS = 4000
 
-        private val instances = WeakHashMap<RuntimeEnvManager, TerminalSessionManager>()
+        private val instances = WeakHashMap<LocalRuntimeEnvManager, TerminalSessionManager>()
 
         /**
          * Proactively inspects `libtermux.so` ELF `PT_LOAD` alignment BEFORE `TerminalSession` creation
@@ -510,7 +500,7 @@ class TerminalSessionManager private constructor(
         @Synchronized
         fun getOrCreate(
             context: Context,
-            runtimeEnvManager: RuntimeEnvManager,
+            runtimeEnvManager: LocalRuntimeEnvManager,
         ): TerminalSessionManager =
             instances.getOrPut(runtimeEnvManager) {
                 TerminalSessionManager(
@@ -519,4 +509,11 @@ class TerminalSessionManager private constructor(
                 )
             }
     }
+}
+
+internal fun <T> installTerminalTab(tabs: List<T>, replaceIndex: Int?, fresh: T, terminate: (T) -> Unit): List<T> {
+    if (replaceIndex == null) return tabs + fresh
+    val updated = tabs.toMutableList()
+    terminate(updated.set(replaceIndex, fresh))
+    return updated
 }

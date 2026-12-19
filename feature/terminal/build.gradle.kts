@@ -34,8 +34,9 @@ android {
 
 dependencies {
     implementation(project(":core:designsystem"))
+    implementation(project(":core:agent-api"))
+    implementation(project(":core:runtime-base"))
     implementation(project(":core:runtime"))
-    implementation(project(":core:acp"))
     implementation(libs.termux.terminal.view)
     implementation(libs.termux.terminal.emulator)
     implementation(libs.androidx.lifecycle.runtime.compose)

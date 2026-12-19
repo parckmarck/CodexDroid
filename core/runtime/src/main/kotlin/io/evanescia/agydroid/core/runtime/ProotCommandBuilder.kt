@@ -1,5 +1,11 @@
 package io.evanescia.agydroid.core.runtime
 
+import io.evanescia.agydroid.core.mcp.LocalMcpServer
+import io.evanescia.agydroid.core.runtime.codex.EffectiveCodexSessionEnv
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import java.io.File
 
 /**
@@ -16,7 +22,71 @@ class ProotCommandBuilder(
         val command: List<String>,
         val environment: Map<String, String>,
         val workingDirectory: File,
-    )
+    ) {
+        override fun toString() = "ProotInvocation(redacted)"
+    }
+
+    fun buildCodexAppServerCommand(
+        codexExecutablePath: String = "${RuntimePaths.TERMUX_PREFIX}/bin/codex",
+        workspaceDir: File = paths.defaultWorkspaceDir,
+        mountSdcard: Boolean = false,
+        httpProxy: String? = null,
+        proxyBridgeToken: String? = null,
+        sandboxMode: String = DEFAULT_CODEX_SANDBOX_MODE,
+        approvalPolicy: String = DEFAULT_CODEX_APPROVAL_POLICY,
+        extraConfigOverrides: List<String> = emptyList(),
+        oauthBridgePort: Int? = null,
+        oauthBridgeToken: String? = null,
+        extraEnv: Map<String, String> = emptyMap(),
+    ): ProotInvocation {
+        val invocation = buildExecCommand(
+            innerArgs = buildList {
+                add(codexExecutablePath)
+                addAll(listOf("-c", "sandbox_mode=\"$sandboxMode\"", "-c", "approval_policy=\"$approvalPolicy\""))
+                extraConfigOverrides.forEach { add("-c"); add(it) }
+                addAll(listOf("app-server", "--stdio"))
+            },
+            workspaceDir = workspaceDir,
+            mountSdcard = mountSdcard,
+            httpProxy = httpProxy,
+            oauthBridgePort = oauthBridgePort,
+            oauthBridgeToken = oauthBridgeToken,
+            extraEnv = buildMap {
+                putAll(extraEnv)
+                remove("CODEXDROID_PROXY_TOKEN")
+                put("CODEX_HOME", paths.codexHomeDir.path)
+                put("NO_PROXY", REQUIRED_NO_PROXY)
+                put("no_proxy", REQUIRED_NO_PROXY)
+                if (!proxyBridgeToken.isNullOrBlank()) put("CODEXDROID_PROXY_TOKEN", proxyBridgeToken)
+            },
+        )
+        require(invocation.environment.keys.none { it.uppercase().endsWith("_API_KEY") } &&
+            (invocation.environment.values + invocation.command).none { API_KEY_PATTERN.containsMatchIn(it) }
+        ) { "Codex accepts a local bridge token, not an API key" }
+        return invocation
+    }
+
+    fun buildCodexMcpServerConfigJson(endpoint: LocalMcpServer.RunningMcpEndpoint): JsonObject =
+        buildJsonObject {
+            putJsonObject("mcp_servers") {
+                putJsonObject("agydroid_device") {
+                    put("url", endpoint.url)
+                    putJsonObject("http_headers") { put("Authorization", endpoint.authorizationHeader) }
+                }
+            }
+        }
+
+    fun buildTermuxAptInstallCodexCommand(httpProxy: String? = null): ProotInvocation =
+        buildExecCommand(
+            innerArgs = listOf(
+                "${RuntimePaths.TERMUX_PREFIX}/bin/bash", "-c",
+                "DEBIAN_FRONTEND=noninteractive apt-get update && " +
+                    "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends " +
+                    "codex git ripgrep ca-certificates",
+            ),
+            httpProxy = httpProxy,
+            extraEnv = mapOf("CODEX_HOME" to paths.codexHomeDir.path),
+        )
 
     fun buildAcpSessionCommand(
         workspaceDir: File = paths.defaultWorkspaceDir,
@@ -98,6 +168,7 @@ class ProotCommandBuilder(
         googleGeminiBaseUrl: String? = null,
         preferredModel: String? = null,
         preferredEffort: String? = null,
+        codexEnv: EffectiveCodexSessionEnv? = null,
     ): ProotInvocation =
         buildExecCommand(
             innerArgs = listOf("${RuntimePaths.TERMUX_PREFIX}/bin/bash", "-l"),
@@ -108,6 +179,14 @@ class ProotCommandBuilder(
             googleGeminiBaseUrl = googleGeminiBaseUrl,
             preferredModel = preferredModel,
             preferredEffort = preferredEffort,
+            extraEnv = buildMap {
+                put("CODEX_HOME", paths.codexHomeDir.path)
+                codexEnv?.proxyBridgeToken?.let { token ->
+                    require(token.matches(Regex("codexdroid-bridge-[0-9a-f]{64}")))
+                    put("CODEXDROID_PROXY_TOKEN", token)
+                    put("CODEXDROID_PROXY_URL", requireNotNull(codexEnv.proxyBaseUrl))
+                }
+            },
         )
 
     fun buildExecCommand(
@@ -210,5 +289,8 @@ class ProotCommandBuilder(
 
     companion object {
         const val REQUIRED_NO_PROXY = "127.0.0.1,localhost,::1"
+        const val DEFAULT_CODEX_SANDBOX_MODE = "danger-full-access"
+        const val DEFAULT_CODEX_APPROVAL_POLICY = "on-request"
+        private val API_KEY_PATTERN = Regex("""\bsk-[A-Za-z0-9_-]+""")
     }
 }

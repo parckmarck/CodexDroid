@@ -2,6 +2,7 @@ package io.evanescia.agydroid.core.device.driver
 
 import io.evanescia.agydroid.core.device.DeviceController
 import io.evanescia.agydroid.core.device.DisplayScaler
+import io.evanescia.agydroid.core.device.isHostPackage
 
 /**
  * Pure Kotlin parsers & sanitizers for `dumpsys window displays`, `wm size`, and `uiautomator dump`
@@ -410,7 +411,7 @@ object ShellOutputParser {
             val windowType = WINDOW_TYPE_REGEX.find(block)?.groupValues?.getOrNull(1).orEmpty()
             val owner = WINDOW_PACKAGE_ATTR_REGEX.find(block)?.groupValues?.getOrNull(1)
             val descriptorPackage = resolvePackageFromWindowTokenContent(insideToken)
-            val hostWindow = owner == "io.evanescia.agydroid" || descriptorPackage == "io.evanescia.agydroid"
+            val hostWindow = owner.isHostPackage() || descriptorPackage.isHostPackage()
             if (!hostWindow && !isFocused && windowType in setOf("WALLPAPER", "2013")) {
                 continue
             }
@@ -418,7 +419,7 @@ object ShellOutputParser {
                 continue
             }
 
-            val pkg = (if (hostWindow) "io.evanescia.agydroid" else owner ?: descriptorPackage)
+            val pkg = (if (descriptorPackage.isHostPackage()) descriptorPackage else owner ?: descriptorPackage)
                 ?: when {
                     windowType.equals("INPUT_METHOD", ignoreCase = true) ||
                         windowType == "2011" ||

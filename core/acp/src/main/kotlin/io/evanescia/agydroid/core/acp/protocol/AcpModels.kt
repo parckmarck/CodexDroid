@@ -725,7 +725,14 @@ object SessionUpdateParser {
             val outStr = formatCompactJsonPreview(rawOutputElem)
             if (outStr.isNotBlank()) parts.add(outStr)
         }
-        return parts.joinToString("\n").takeIf { it.isNotBlank() }?.take(1200)
+        return parts.joinToString("\n").takeIf { it.isNotBlank() }?.preview(1200)
+    }
+
+    private fun String.preview(limit: Int): String {
+        if (length <= limit) return this
+        val suffix = "…（仅预览，后文已省略）"
+        val end = limit - suffix.length
+        return take(if (this[end - 1].isHighSurrogate()) end - 1 else end) + suffix
     }
 
     fun formatCompactJsonPreview(elem: JsonElement): String =
@@ -735,9 +742,9 @@ object SessionUpdateParser {
                 elem["command"]?.jsonPrimitive?.contentOrNull
                     ?: elem["CommandLine"]?.jsonPrimitive?.contentOrNull
                     ?: elem["path"]?.jsonPrimitive?.contentOrNull
-                    ?: elem.toString().take(400)
+                    ?: elem.toString().preview(400)
             }
-            else -> elem.toString().take(400)
+            else -> elem.toString().preview(400)
         }
 
     fun isTruthyCapability(elem: JsonElement?): Boolean =

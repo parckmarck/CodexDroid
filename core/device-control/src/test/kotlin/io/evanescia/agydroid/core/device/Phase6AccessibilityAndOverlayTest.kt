@@ -9,6 +9,7 @@ import io.evanescia.agydroid.core.device.service.EmergencyStopOverlay
 import io.evanescia.agydroid.core.device.service.accessibilitySnapshot
 import io.evanescia.agydroid.core.device.service.isPassiveAccessibilityDecor
 import io.evanescia.agydroid.core.device.service.mapAccessibilityScreenshotError
+import io.evanescia.agydroid.core.device.service.readableChild
 import io.evanescia.agydroid.core.device.service.selectAccessibilityTarget
 import android.view.accessibility.AccessibilityWindowInfo as Win
 import kotlinx.coroutines.*
@@ -32,6 +33,7 @@ class Phase6AccessibilityAndOverlayTest {
         var attributes = """focused="true" enabled="true" editable="true" password="false""""
         var rootPackage = app.packageName!!
         var hierarchy: String? = null
+        var children = emptyList<String?>()
         var resolve: (String) -> String = { "io.evanescia.agydroid/.MainActivity" }
         val launches = mutableListOf<String>()
         var entered = ""
@@ -39,8 +41,10 @@ class Phase6AccessibilityAndOverlayTest {
         val segments = mutableListOf<GestureSegmentPlanner.Segment>()
         var mask = emptyList<WindowBounds>()
         override fun inspect() = window
-        override suspend fun tree(window: Window) =
-            hierarchy ?: """<hierarchy rotation="0"><node package="$rootPackage" text="secret" $attributes bounds="[0,0][50,50]"/></hierarchy>"""
+        override suspend fun tree(window: Window): String {
+            val nodes = children.joinToString("") { readableChild(it) }
+            return hierarchy ?: """<hierarchy rotation="0"><node package="$rootPackage" text="secret" $attributes bounds="[0,0][50,50]">$nodes</node></hierarchy>"""
+        }
         override suspend fun screenshot(): AccessibilityBridge.Screenshot {
             waitForScreenshot()
             afterCapture()
@@ -118,6 +122,27 @@ class Phase6AccessibilityAndOverlayTest {
             }
         }
         assertTrue(b.segments.isEmpty())
+    }
+
+    @Test fun unreadablePasswordChildRevokesObservationUntilCompleteTraversal() = runBlocking {
+        val b = Bridge()
+        val driver = AccessibilityDriver(30, bridge = b)
+        val password = """<node password="true" bounds="[10,10][40,40]"/>"""
+        b.children = listOf(password)
+        val first = driver.dumpUiTree()
+        assertEquals(listOf(WindowBounds(10,10,40,40)), first.passwordBounds)
+        b.children = listOf(null)
+        denied("UI_TREE_INCOMPLETE") { driver.dumpUiTree(useSharedViewport = false) }
+        assertNull(driver.displayScaler.latestViewport)
+        denied("OBSERVATION_REQUIRED") { driver.captureScreenshot() }
+        denied("OBSERVATION_REQUIRED") { driver.tap(20, 20, expectedWindow = first.postCaptureWindow) }
+        assertTrue(b.segments.isEmpty())
+        b.children = listOf(password)
+        val verified = driver.dumpUiTree()
+        driver.captureScreenshot(additionalMasks = verified.passwordBounds)
+        assertTrue(WindowBounds(10,10,40,40) in b.mask)
+        driver.tap(50, 60)
+        assertEquals(1, b.segments.size)
     }
 
     @Test fun quotedUiTextIsNotSecurityMetadata() {
@@ -289,6 +314,17 @@ class Phase6AccessibilityAndOverlayTest {
         assertNull(driver.displayScaler.latestViewport)
         b.waitForScreenshot = {}
         assertEquals(app.packageName, driver.captureScreenshot().foregroundPackage)
+    }
+
+    @Test fun emergencyBallNeverExemptsAFocusedHostInAnyFlavor() {
+        for (pkg in listOf("io.evanescia.agydroid", "io.evanescia.codexdroid", "io.evanescia.codexdroid.remote")) {
+            val overlay = ball.copy(packageName = pkg)
+            assertTrue(overlay.isEmergencyBallAbove(app))
+            assertFalse(overlay.copy(isFocused = true).isEmergencyBallAbove(app))
+            val host = app.copy(packageName = pkg)
+            assertFalse(ball.isEmergencyBallAbove(host))
+            assertTrue(pkg in accessibilitySnapshot(listOf(ball, host), host, true, 600, 900, 0).allForegroundPackages)
+        }
     }
 
     @Test fun onlyExactBoundedUnfocusedOverlayIsExemptAcrossInventories() {

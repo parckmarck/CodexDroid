@@ -54,7 +54,7 @@ class Phase5LocalMcpServerAndGuardTest {
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    private class Harness(
+    internal class Harness(
         maxStepsPerTurn: Int = 30,
     ) {
         val foregroundPkgRef = AtomicReference("com.example.reader")

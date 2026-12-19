@@ -34,7 +34,8 @@ android {
 
 dependencies {
     implementation(project(":core:designsystem"))
-    implementation(project(":core:runtime"))
+    implementation(project(":core:agent-api"))
+    implementation(project(":core:runtime-base"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.compose)
@@ -42,4 +43,7 @@ dependencies {
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.material3)
+
+    testImplementation(libs.junit4)
+    testImplementation(libs.kotlinx.coroutines.test)
 }

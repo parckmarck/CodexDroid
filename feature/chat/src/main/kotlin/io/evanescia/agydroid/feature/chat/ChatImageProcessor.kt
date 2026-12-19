@@ -6,7 +6,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
-import io.evanescia.agydroid.core.acp.client.SessionRepository
+import io.evanescia.agydroid.core.agent.model.ImageAttachmentPayload
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -17,7 +17,7 @@ import kotlin.math.roundToInt
 /**
  * Downscales user-selected gallery photos to `longEdge <= 1536px` and compresses them as JPEG
  * starting at quality `82` (stepping down if needed so raw bytes stay `<= 1 MB`) before Base64
- * encoding into ACP `session/prompt` `image` content blocks.
+ * encoding into an engine-independent image attachment.
  */
 object ChatImageProcessor {
     const val MAX_LONG_EDGE_PX: Int = 1536
@@ -63,7 +63,7 @@ object ChatImageProcessor {
     suspend fun compressUriToAttachment(
         context: Context,
         uri: Uri,
-    ): SessionRepository.ImageAttachmentPreview = withContext(Dispatchers.Default) {
+    ): ImageAttachmentPayload = withContext(Dispatchers.Default) {
         val displayName = resolveFileName(context, uri)
 
         // Pass 1: Read bounds without pixel allocation (`decodeStream` returns null by design when inJustDecodeBounds=true)
@@ -106,7 +106,7 @@ object ChatImageProcessor {
             val finalH = scaledBitmap.height
             val jpegBytes = encodeUnderByteLimit(scaledBitmap, MAX_RAW_IMAGE_BYTES)
             val base64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
-            SessionRepository.ImageAttachmentPreview(
+            ImageAttachmentPayload(
                 fileName = displayName,
                 mimeType = "image/jpeg",
                 width = finalW,

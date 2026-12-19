@@ -1,16 +1,16 @@
 package io.evanescia.agydroid.feature.chat
 
 import androidx.compose.runtime.Immutable
-import io.evanescia.agydroid.core.acp.protocol.PlanEntryItem
+import io.evanescia.agydroid.core.agent.model.PlanStepItem
 
 // Copy the source, not the formatted blocks: markup, indentation and line endings matter.
 internal fun copyableText(source: String): String? = source.takeUnless { it.isBlank() }
 
-internal fun planText(steps: List<PlanEntryItem>): String =
+internal fun planText(steps: List<PlanStepItem>): String =
     steps.filter { it.content.isNotBlank() }.joinToString("\n") { step ->
         val icon = when (step.status) {
             "completed", "done" -> "✓"
-            "in_progress" -> "●"
+            "in_progress", "inProgress" -> "●"
             else -> "○"
         }
         "$icon ${step.content}"
@@ -48,7 +48,7 @@ object MarkdownBlockParser {
         val blocks = ArrayList<Block>()
         val lines = rawMarkdown.replace("\r\n", "\n").split('\n')
 
-        var inCodeFence = false
+        var fenceLength = 0
         var codeLanguage = ""
         val codeBuf = StringBuilder()
         val paragraphBuf = StringBuilder()
@@ -63,21 +63,24 @@ object MarkdownBlockParser {
         for (line in lines) {
             val trimmedStart = line.trimStart()
             if (trimmedStart.startsWith("```")) {
-                if (!inCodeFence) {
+                val runLength = trimmedStart.takeWhile { it == '`' }.length
+                val rest = trimmedStart.substring(runLength)
+                if (fenceLength == 0) {
                     flushParagraph()
-                    inCodeFence = true
-                    codeLanguage = trimmedStart.removePrefix("```").trim()
+                    fenceLength = runLength
+                    codeLanguage = rest.trim()
                     codeBuf.setLength(0)
-                } else {
+                    continue
+                } else if (runLength >= fenceLength && rest.isBlank()) {
                     blocks.add(Block.CodeBlock(language = codeLanguage, code = codeBuf.toString().removeSuffix("\n")))
-                    inCodeFence = false
+                    fenceLength = 0
                     codeLanguage = ""
                     codeBuf.setLength(0)
+                    continue
                 }
-                continue
             }
 
-            if (inCodeFence) {
+            if (fenceLength > 0) {
                 codeBuf.append(line).append('\n')
                 continue
             }
@@ -121,7 +124,7 @@ object MarkdownBlockParser {
             }
         }
 
-        if (inCodeFence) {
+        if (fenceLength > 0) {
             blocks.add(Block.CodeBlock(language = codeLanguage, code = codeBuf.toString().removeSuffix("\n")))
         } else {
             flushParagraph()

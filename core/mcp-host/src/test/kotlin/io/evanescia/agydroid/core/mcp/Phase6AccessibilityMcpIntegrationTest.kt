@@ -21,13 +21,19 @@ class Phase6AccessibilityMcpIntegrationTest {
         val launches = mutableListOf<String>()
         var onResolve: (String) -> String = { "$it/.Reader" }
         var protectedNode = """<node password="true" focused="true" bounds="[100,100][200,200]" text="private"/>"""
+        var unreadable = false
+        var captures = 0
         var frameMasks = emptyList<DeviceController.WindowBounds>()
         var window = Window("com.example.reader", windowDescriptor = "window:1", logicalWidth = 600, logicalHeight = 900,
             hasWindowInventory = true, focusedWindowBounds = DeviceController.WindowBounds(0,0,600,900))
         val bridge = object : AccessibilityBridge {
             override fun inspect() = window
-            override suspend fun tree(window: Window) = """<hierarchy><node package="com.example.reader">$protectedNode</node></hierarchy>"""
+            override suspend fun tree(window: Window): String {
+                if (unreadable) throw DeviceControlException("UI_TREE_INCOMPLETE", "Unreadable password child")
+                return """<hierarchy><node package="com.example.reader">$protectedNode</node></hierarchy>"""
+            }
             override suspend fun screenshot() = AccessibilityBridge.Screenshot { window, scaler, _ ->
+                captures++
                 frameMasks = window.visualOccludingWindowBounds
                 DisplayScaler.TranscodedWebpFrame(byteArrayOf(1,2,3), scaler.computeViewport(600,900), window.focusedWindowBounds)
             }
@@ -43,7 +49,7 @@ class Phase6AccessibilityMcpIntegrationTest {
         val router = DeviceControlRouter(driver.displayScaler, accessibilityDriverOverride = driver,
             shizukuReadyProbe = { false }, rootReadyProbe = { false }, accessibilityEnabledProbe = { true },
             sdkIntProvider = { api }, accessibilityConnectedProbe = { true })
-        val guard = HostSecurityGuard().apply { setDeviceControlAuthorized(true); beginPromptTurn() }
+        val guard = HostSecurityGuard(maxStepsPerTurn = 50).apply { setDeviceControlAuthorized(true); beginPromptTurn() }
         val server = LocalMcpServer(securityGuard = guard, deviceRouter = router)
         application { server.installMcpStreamableHttpRoutes(this) }
         val path = "/mcp/${server.secretPathToken}"
@@ -86,6 +92,25 @@ class Phase6AccessibilityMcpIntegrationTest {
         assertEquals(api < 30, shot.getValue("isError").jsonPrimitive.boolean)
         assertTrue(shot.toString().contains(if (api < 30) "SCREENSHOT_UNSUPPORTED_API28" else "image/webp"))
         if (api >= 30) assertEquals(listOf(DeviceController.WindowBounds(100,100,200,200)), frameMasks)
+        if (api >= 30) {
+            val tap = """{"x":150,"y":150}"""
+            for (tool in listOf("device_ui_tree", "device_screenshot", "device_tap")) {
+                assertNotNull(driver.displayScaler.latestViewport)
+                val before = captures
+                unreadable = true
+                assertTrue("UI_TREE_INCOMPLETE" in call(20, tool, if (tool == "device_tap") tap else "{}").toString())
+                assertNull(driver.displayScaler.latestViewport)
+                assertTrue("OBSERVATION_REQUIRED" in call(21, "device_tap", tap).toString())
+                assertTrue("UI_TREE_INCOMPLETE" in call(22, "device_screenshot").toString())
+                assertEquals(before, captures)
+                unreadable = false
+                assertTrue("OBSERVATION_REQUIRED" in call(23, "device_tap", tap).toString())
+                assertTrue("image/webp" in call(24, "device_screenshot").toString())
+                assertEquals(listOf(DeviceController.WindowBounds(100,100,200,200)), frameMasks)
+                assertTrue("SENSITIVE_PASSWORD_FIELD" in call(25, "device_tap", tap).toString())
+                assertEquals(0, segments.get())
+            }
+        }
         val tree = call(3, "device_ui_tree").getValue("result").jsonObject
         assertFalse(tree.getValue("isError").jsonPrimitive.boolean)
         assertTrue(tree.toString().contains("com.example.reader"))

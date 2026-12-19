@@ -10,7 +10,6 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
-import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean
@@ -300,14 +299,9 @@ class OAuthBridgeServer(
         }
     }
 
-    internal fun parseAndValidateOutboundAuthUrl(rawUrl: String): OAuthUrlPayload {
-        val uri = URI(rawUrl.trim())
-        val scheme = uri.scheme?.lowercase().orEmpty()
-        if (scheme != "https" || uri.host.isNullOrBlank() || uri.rawUserInfo != null) {
-            throw SecurityException("Rejected non-HTTPS OAuth authorization URL")
-        }
-
-        val queryParams = parseQueryMap(uri.rawQuery.orEmpty())
+    fun parseAndValidateOutboundAuthUrl(rawUrl: String): OAuthUrlPayload {
+        val validated = OutboundAuthUrl(rawUrl)
+        val queryParams = validated.query
         val redirectUriRaw = queryParams["redirect_uri"]
         var remoteCodeCallback = false
         val expectedCallbackPort = redirectUriRaw?.let { redir ->
@@ -325,7 +319,7 @@ class OAuthBridgeServer(
         }
         val state = queryParams["state"]
         return OAuthUrlPayload(
-            authUrl = rawUrl.trim(),
+            authUrl = validated.url,
             expectedCallbackPort = expectedCallbackPort,
             expectedState = state,
             usesRemoteCodeCallback = remoteCodeCallback,
@@ -337,19 +331,7 @@ class OAuthBridgeServer(
         private const val MAX_URL_BODY_BYTES = 8192
         private const val MAX_HEADER_LINE_BYTES = 4096
 
-        internal fun parseQueryMap(rawQuery: String): Map<String, String> {
-            if (rawQuery.isBlank()) return emptyMap()
-            val out = LinkedHashMap<String, String>()
-            for (pair in rawQuery.split('&')) {
-                if (pair.isEmpty()) continue
-                val key = URLDecoder.decode(pair.substringBefore('='), StandardCharsets.UTF_8.name())
-                require(key !in out || key !in setOf("code", "state", "error", "redirect_uri", "key")) {
-                    "认证参数重复"
-                }
-                out[key] = URLDecoder.decode(pair.substringAfter('=', ""), StandardCharsets.UTF_8.name())
-            }
-            return out
-        }
+        fun parseQueryMap(rawQuery: String) = OutboundAuthUrl.parseQueryMap(rawQuery)
 
         private fun readAsciiHeaderLine(input: BufferedInputStream): String? {
             val sb = StringBuilder(128)

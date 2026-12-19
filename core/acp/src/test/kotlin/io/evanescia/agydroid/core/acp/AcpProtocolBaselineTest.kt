@@ -4,6 +4,8 @@ import io.evanescia.agydroid.core.acp.client.AcpClient
 import io.evanescia.agydroid.core.acp.client.SessionRepository
 import io.evanescia.agydroid.core.acp.protocol.AcpJson
 import io.evanescia.agydroid.core.acp.protocol.InitializeResult
+import io.evanescia.agydroid.core.acp.protocol.SessionUpdateParser
+import kotlinx.serialization.json.JsonPrimitive
 import io.evanescia.agydroid.core.acp.transport.AcpProcessTransport
 import io.evanescia.agydroid.core.acp.transport.FrameTooLargeException
 import org.junit.Assert.assertEquals
@@ -14,6 +16,15 @@ import org.junit.Test
 import java.io.ByteArrayInputStream
 
 class AcpProtocolBaselineTest {
+    @Test
+    fun truncatedDetailsAreMarkedWithinThePreviewLimit() {
+        val full = "x".repeat(1200)
+        assertEquals(full, SessionUpdateParser.extractToolDetailText(null, rawOutputElem = JsonPrimitive(full)))
+        val preview = SessionUpdateParser.extractToolDetailText(null, rawOutputElem = JsonPrimitive(full + "y"))!!
+        assertEquals(1200, preview.length)
+        assertTrue(preview.endsWith("（仅预览，后文已省略）"))
+    }
+
     @Test
     fun `decodes synthetic agy 1_5_17 baseline with unknown future fields`() {
         val rawResult = """

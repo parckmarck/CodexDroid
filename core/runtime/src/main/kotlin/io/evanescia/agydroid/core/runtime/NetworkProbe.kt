@@ -27,6 +27,8 @@ class NetworkProbe(
         )
     },
     private val loopbackClient: OkHttpClient = OkHttpProxyFactory.buildLoopbackDirectClient(timeoutSeconds = 5L),
+    private val updateUrl: String = "https://packages.termux.dev/apt/termux-main/dists/stable/Release",
+    private val cliUrl: String = DEFAULT_CLI_PROBE_URL,
 ) {
     enum class Channel {
         HOST_DOWNLOADER,
@@ -109,8 +111,8 @@ class NetworkProbe(
     suspend fun probeAll(
         httpProxyUrl: String? = null,
         systemVpnActive: Boolean = false,
-        manifestUrl: String = AgyBinaryManager.OFFICIAL_MANIFEST_URL,
-        cliTargetUrl: String = DEFAULT_CLI_PROBE_URL,
+        manifestUrl: String = updateUrl,
+        cliTargetUrl: String = cliUrl,
         cliProbeRunner: CliProbeRunner? = null,
         loopbackInnerRunner: LoopbackInnerRunner? = null,
         browserExplicitlyVerified: Boolean = false,
@@ -156,7 +158,7 @@ class NetworkProbe(
     }
 
     suspend fun probeHostDownloader(
-        manifestUrl: String = AgyBinaryManager.OFFICIAL_MANIFEST_URL,
+        manifestUrl: String = updateUrl,
         httpProxyUrl: String? = null,
     ): ChannelProbeDetail = withContext(Dispatchers.IO) {
         val startNs = System.nanoTime()
@@ -198,13 +200,13 @@ class NetworkProbe(
                 status = ProbeStatus.UNREACHABLE,
                 latencyMs = elapsedMs,
                 summary = "连接失败：${SensitiveLogSanitizer.redact(err.message ?: err::class.simpleName.orEmpty())}",
-                diagnosticHint = "宿主 OkHttp 无法访问官方下载源。可配置 App 代理、开启系统 VPN，或直接手动导入本地 agy 文件。",
+                diagnosticHint = "宿主 OkHttp 无法访问官方下载源。可配置 App 代理、开启系统 VPN，或直接手动导入本地安装包。",
             )
         }
     }
 
     suspend fun probeCliProcess(
-        cliTargetUrl: String = DEFAULT_CLI_PROBE_URL,
+        cliTargetUrl: String = cliUrl,
         httpProxyUrl: String? = null,
         cliProbeRunner: CliProbeRunner? = null,
     ): ChannelProbeDetail = withContext(Dispatchers.IO) {
@@ -233,7 +235,7 @@ class NetworkProbe(
                 channel = Channel.CLI_PROCESS,
                 status = ProbeStatus.REACHABLE,
                 latencyMs = elapsedMs,
-                summary = "proot 内 TLS 与 Google API 可达 (HTTP $code, ${elapsedMs}ms)",
+                summary = "proot 内 TLS 与 API 可达 (HTTP $code, ${elapsedMs}ms)",
             )
         } else {
             val detailMsg = outcome.errorSummary.ifBlank { "curl exit=${outcome.exitCode}, http=${code ?: "none"}" }
@@ -264,11 +266,11 @@ class NetworkProbe(
         }
         val hint = when {
             hasAppProxy && !systemVpnActive ->
-                "当前仅配置了 App 内代理，未检测到系统级 VPN（TUN）。Chrome Custom Tabs 外部浏览器不会继承 App 环境变量代理；若浏览器打不开 Google 登录页，请开启系统 VPN、跨设备授权后手动粘贴回调链接，或直接改用免浏览器的 Gemini API Key。"
+                "当前仅配置了 App 内代理，未检测到系统级 VPN（TUN）。Chrome Custom Tabs 外部浏览器不会继承 App 环境变量代理；若浏览器打不开登录页，请开启系统 VPN 或改用 API Key。"
             systemVpnActive ->
                 "检测到系统 VPN 已开启，但浏览器网络仍独立于 CLI（不在 UI 做自动可达推导）。请确保系统 VPN 开启了“绕过局域网/本地回环 (127.0.0.1)”，否则授权跳回时需手动粘贴回调链接。"
             else ->
-                "外部浏览器独立使用系统网络，不共享 App 内代理配置。若无法在浏览器完成 Google OAuth，可直接使用免浏览器的 Gemini API Key 模式。"
+                "外部浏览器独立使用系统网络，不共享 App 内代理配置。若无法在浏览器完成 OAuth，可改用 API Key。"
         }
         return ChannelProbeDetail(
             channel = Channel.SYSTEM_BROWSER,
@@ -327,7 +329,7 @@ class NetworkProbe(
                 status = ProbeStatus.UNREACHABLE,
                 latencyMs = elapsedMs,
                 summary = "本地回环监听异常：${SensitiveLogSanitizer.redact(err.message ?: err::class.simpleName.orEmpty())}",
-                diagnosticHint = "无法在 127.0.0.1 绑定随机端口，建议改用 Gemini API Key 模式。",
+                diagnosticHint = "无法在 127.0.0.1 绑定随机端口，请检查本机网络限制。",
             )
         } finally {
             bridge.stop()
@@ -335,7 +337,7 @@ class NetworkProbe(
     }
 
     companion object {
-        const val DEFAULT_CLI_PROBE_URL = "https://generativelanguage.googleapis.com"
+        const val DEFAULT_CLI_PROBE_URL = "https://api.openai.com/v1/models"
 
         fun isSystemVpnActive(context: Context): Boolean =
             runCatching {
@@ -345,7 +347,7 @@ class NetworkProbe(
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
             }.getOrDefault(false)
 
-        fun createProotCliRunner(runtimeEnvManager: RuntimeEnvManager): CliProbeRunner =
+        fun createProotCliRunner(runtimeEnvManager: LocalRuntimeEnvManager): CliProbeRunner =
             CliProbeRunner { targetUrl, httpProxy ->
                 val primaryAbi = android.os.Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
                 if (primaryAbi != "arm64-v8a") {
@@ -379,7 +381,7 @@ class NetworkProbe(
                 )
             }
 
-        fun createProotLoopbackRunner(runtimeEnvManager: RuntimeEnvManager): LoopbackInnerRunner =
+        fun createProotLoopbackRunner(runtimeEnvManager: LocalRuntimeEnvManager): LoopbackInnerRunner =
             LoopbackInnerRunner { healthUrl, httpProxy ->
                 val primaryAbi = android.os.Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
                 if (primaryAbi != "arm64-v8a") return@LoopbackInnerRunner true

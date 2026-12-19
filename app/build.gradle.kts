@@ -16,14 +16,15 @@ val hasReleaseSigning = !releaseStoreFile.isNullOrBlank() &&
 
 android {
     namespace = "io.evanescia.agydroid"
+    sourceSets.getByName("main").java.srcDir("../app-shared/src/main/kotlin")
     compileSdk = libs.versions.compileSdk.get().toInt()
 
     defaultConfig {
         applicationId = "io.evanescia.agydroid"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
-        versionCode = 2
-        versionName = "1.0.0"
+        versionCode = 3
+        versionName = "1.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
@@ -105,8 +106,12 @@ android {
 
 dependencies {
     implementation(project(":core:designsystem"))
+    implementation(project(":core:agent-api"))
+    implementation(project(":core:runtime-base"))
     implementation(project(":core:runtime"))
+    implementation(project(":core:runtime-agy"))
     implementation(project(":core:acp"))
+    implementation(project(":core:codex-rpc"))
     implementation(project(":core:mcp-host"))
     implementation(project(":core:device-control"))
     implementation(project(":feature:onboarding"))

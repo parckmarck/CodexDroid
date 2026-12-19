@@ -3,14 +3,16 @@ package io.evanescia.agydroid.feature.chat
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -18,6 +20,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -40,9 +43,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -50,6 +55,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -62,51 +68,184 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import io.evanescia.agydroid.core.acp.client.SessionRepository
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import io.evanescia.agydroid.core.agent.engine.AgentSessionEngine
+import io.evanescia.agydroid.core.agent.engine.BinaryRollbackCapability
+import io.evanescia.agydroid.core.agent.engine.ReviewAndHistoryCapability
+import io.evanescia.agydroid.core.agent.facade.AuthMode
+import io.evanescia.agydroid.core.agent.facade.HostWorkspaceFacade
+import io.evanescia.agydroid.core.agent.model.ConnectionState
+import io.evanescia.agydroid.core.agent.model.EngineKind
+import io.evanescia.agydroid.core.agent.model.ImageAttachmentPayload
+import io.evanescia.agydroid.core.agent.model.ProductProfile
+import io.evanescia.agydroid.core.agent.model.TurnPhase
+import io.evanescia.agydroid.core.agent.model.UnifiedChatSessionState
+import io.evanescia.agydroid.core.agent.model.UnifiedTimelineEntry
 import io.evanescia.agydroid.core.designsystem.EvanesciaPalette
 import io.evanescia.agydroid.core.designsystem.EvanesciaScreenBackdrop
 import io.evanescia.agydroid.core.designsystem.FeiyingBladeButton
 import io.evanescia.agydroid.core.designsystem.FeiyingCard
 import io.evanescia.agydroid.core.designsystem.FeiyingOutlinedButton
 import io.evanescia.agydroid.core.designsystem.RulerTickDivider
-import io.evanescia.agydroid.core.runtime.AcpSessionController
-import io.evanescia.agydroid.core.runtime.ModelAndEffortCatalog
 import io.evanescia.agydroid.core.runtime.PowerKeepAliveHelper
 import io.evanescia.agydroid.core.runtime.ReasoningEffortLevel
-import io.evanescia.agydroid.core.runtime.RuntimeEnvManager
-import io.evanescia.agydroid.core.runtime.SensitiveLogSanitizer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal const val MAX_CLIPBOARD_UTF8_BYTES = 256 * 1024
+
+internal fun exceedsClipboardLimit(text: String): Boolean =
+    text.length > MAX_CLIPBOARD_UTF8_BYTES || text.toByteArray(Charsets.UTF_8).size > MAX_CLIPBOARD_UTF8_BYTES
+
+internal fun copyOrExport(content: String, copy: (String) -> Unit, export: (String) -> Boolean): String {
+    val oversized = exceedsClipboardLimit(content)
+    if (!oversized) {
+        try {
+            copy(content)
+            return "已复制"
+        } catch (_: Exception) {
+            // Binder can reject even a small clip when the shared buffer is busy.
+        }
+    }
+    if (!export(content)) return "导出失败"
+    return if (oversized) "内容过长，已打开导出" else "复制失败，已打开导出"
+}
+
+// Retain the exact tapped snapshot across rotation, never in a saved-state Bundle.
+internal class ChatExportState : ViewModel() {
+    var pending: String? = null
+}
+
+private val LocalExport = staticCompositionLocalOf<(String) -> Boolean> { error("Missing chat export handler") }
+
+@Composable
+private fun rememberChatExport(): (String) -> Boolean {
+    val state = viewModel<ChatExportState>()
+    val context = LocalContext.current.applicationContext
+    fun report(message: String) = Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) { uri ->
+        val content = state.pending
+        state.pending = null
+        if (uri != null) {
+            state.viewModelScope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        checkNotNull(content)
+                        checkNotNull(context.contentResolver.openOutputStream(uri))
+                            .bufferedWriter(Charsets.UTF_8).use { it.write(content) }
+                    }
+                    report("已导出完整内容")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    report("导出失败")
+                }
+            }
+        }
+    }
+    return remember(launcher, state) {
+        export@{ content ->
+            if (state.pending != null) return@export false
+            state.pending = content
+            try {
+                launcher.launch("对话内容.md")
+                true
+            } catch (_: RuntimeException) {
+                state.pending = null
+                false
+            }
+        }
+    }
+}
+
+internal fun restoreFailedDraft(
+    currentText: String,
+    currentImages: MutableList<ImageAttachmentPayload>,
+    textSnapshot: String,
+    imagesSnapshot: List<ImageAttachmentPayload>,
+): String {
+    imagesSnapshot.forEach { if (it !in currentImages) currentImages.add(it) }
+    return currentText.ifBlank { textSnapshot }
+}
+
+@Composable
+fun ChatScreen(hostFacade: HostWorkspaceFacade) {
+    val activeEngine by hostFacade.engineOrchestrator.activeEngine.collectAsStateWithLifecycle()
+    CompositionLocalProvider(LocalExport provides rememberChatExport()) {
+        key(activeEngine) {
+            BoxWithConstraints(Modifier.fillMaxSize()) {
+                ChatContent(hostFacade, activeEngine, maxHeight)
+            }
+        }
+    }
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
+private fun ChatContent(hostFacade: HostWorkspaceFacade, activeEngine: AgentSessionEngine, availableHeight: Dp) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val controller: AcpSessionController = runtimeEnvManager.acpSessionController
-    val uiState by controller.repository.uiState.collectAsStateWithLifecycle()
+    val uiState: UnifiedChatSessionState by activeEngine.state.collectAsStateWithLifecycle()
+    val auth = hostFacade.authFor(activeEngine.kind)
+    val models = hostFacade.modelsFor(activeEngine.kind)
+    val rollback: BinaryRollbackCapability? = activeEngine.binaryRollbackCapability
+    val binary = hostFacade.localRuntime?.binaries?.get(activeEngine.kind)
+    val remoteCapability = activeEngine.remoteEndpointCapability
+    val remoteEndpoint = remoteCapability?.endpoint?.collectAsStateWithLifecycle()?.value
+    val orchestrator = hostFacade.engineOrchestrator
+    val topBarMode = remember(hostFacade.productProfile, orchestrator, remoteEndpoint) {
+        ChatAdaptivePolicy.resolveTopBarMode(
+            hostFacade.productProfile, orchestrator.availableKinds, activeEngine.kind, remoteEndpoint,
+        )
+    }
+    val composerMode = ChatAdaptivePolicy.resolveComposerMode(
+        uiState.turnPhase, uiState.capabilities, activeEngine.steerCapability != null,
+        hasActiveTurnId = !uiState.activeTurnId.isNullOrBlank(),
+    )
+    fun workspacePath() = hostFacade.workspacePathFor(activeEngine.kind)
+
+    suspend fun <T> onEngine(action: suspend (AgentSessionEngine) -> Result<T>): Result<T> {
+        return try {
+            // A single-engine host can claim a prompt immediately even during lazy connection.
+            if (orchestrator.availableKinds.size == 1) action(activeEngine)
+            else orchestrator.withActiveEngine(activeEngine.kind, action)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     val listState = rememberLazyListState()
 
     var inputText by remember { mutableStateOf("") }
-    val pendingImages = remember { mutableStateListOf<SessionRepository.ImageAttachmentPreview>() }
+    val pendingImages = remember { mutableStateListOf<ImageAttachmentPayload>() }
     var composerFeedback by remember { mutableStateOf<String?>(null) }
+    var switching by remember { mutableStateOf(false) }
+    var probing by remember { mutableStateOf(false) }
+    var quickActionRunning by remember { mutableStateOf(false) }
+    var submitting by remember { mutableStateOf(false) }
     var compressingImage by remember { mutableStateOf(false) }
     var showHistoryDialog by remember { mutableStateOf(false) }
     var showModelDialog by remember { mutableStateOf(false) }
     var showEffortDialog by remember { mutableStateOf(false) }
 
-    val secretStore = runtimeEnvManager.secretStore
-    var authStatus by remember { mutableStateOf(runtimeEnvManager.authManager.currentAuthStatus()) }
-    var selectedModelId by remember { mutableStateOf(secretStore.selectedModelId) }
-    var thirdPartyConfig by remember { mutableStateOf(secretStore.thirdPartyApiConfig) }
-    var selectedEffort by remember {
-        mutableStateOf(ReasoningEffortLevel.fromCliValue(secretStore.selectedEffortLevel))
-    }
+    var authStatus by remember { mutableStateOf(auth.currentAuthStatus()) }
+    var selectedModelId by remember { mutableStateOf(models.selectedModelId) }
+    var thirdPartyConfig by remember { mutableStateOf(auth.thirdPartyApiConfig) }
+    var selectedEffort by remember { mutableStateOf(models.selectedEffort) }
     var cliDiscoveredModels by remember { mutableStateOf<List<String>>(emptyList()) }
     var probingCliModels by remember { mutableStateOf(false) }
 
@@ -117,11 +256,111 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
         mutableStateOf(PowerKeepAliveHelper.areNotificationsEnabled(context))
     }
 
+    fun switchEngine(kind: EngineKind) {
+        if (switching) return
+        if (uiState.turnPhase != TurnPhase.IDLE) {
+            composerFeedback = "请先停止当前提问，再切换引擎。"
+            return
+        }
+        switching = true
+        scope.launch {
+            try {
+                orchestrator.switchTo(kind).onFailure { composerFeedback = "切换引擎失败：${it.message}" }
+            } finally {
+                switching = false
+            }
+        }
+    }
+
+    fun probeLatency() {
+        if (remoteCapability == null || probing) return
+        probing = true
+        scope.launch {
+            try {
+                onEngine { remoteCapability.probeLatencyMs() }
+                    .onFailure { composerFeedback = "测速失败：${it.message}" }
+            } finally {
+                probing = false
+            }
+        }
+    }
+
+    fun quickAction(label: String, success: String, action: suspend ReviewAndHistoryCapability.() -> Result<*>) {
+        if (quickActionRunning) return
+        quickActionRunning = true
+        composerFeedback = "$label…"
+        scope.launch {
+            try {
+                onEngine { engine ->
+                    val state = engine.state.value
+                    check(state.turnPhase == TurnPhase.IDLE && state.connectionState == ConnectionState.READY) {
+                        "请等待当前操作完成并连接引擎"
+                    }
+                    checkNotNull(engine.reviewAndHistoryCapability) { "当前会话不支持此操作" }.action()
+                }.onSuccess { composerFeedback = success }
+                    .onFailure { composerFeedback = "$label 失败：${it.message}" }
+            } finally {
+                quickActionRunning = false
+            }
+        }
+    }
+
+    fun submitDraft(steer: Boolean) {
+        if (submitting) return
+        val textSnapshot = inputText
+        val imagesSnapshot = pendingImages.toList()
+        val label = if (steer) "追加引导" else "发送"
+        var failed = false
+        fun onError(error: Throwable) {
+            scope.launch {
+                failed = true
+                inputText = restoreFailedDraft(inputText, pendingImages, textSnapshot, imagesSnapshot)
+                composerFeedback = "$label 失败：${ChatAdaptivePolicy.redactStatus(error.message.orEmpty())}"
+            }
+        }
+        composerFeedback = null
+        submitting = true
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                onEngine { engine ->
+                    if (inputText != textSnapshot || pendingImages.toList() != imagesSnapshot) {
+                        return@onEngine Result.success(false)
+                    }
+                    if (steer) {
+                        val capability = engine.steerCapability
+                            ?: return@onEngine Result.failure(IllegalStateException("当前会话不支持追加引导"))
+                        val state = engine.state.value
+                        check(state.turnPhase == TurnPhase.STREAMING && !state.activeTurnId.isNullOrBlank()) {
+                            "当前输出已结束"
+                        }
+                        capability.steerActiveTurn(textSnapshot, imagesSnapshot).map { true }
+                    } else {
+                        Result.success(engine.submitPrompt(
+                            text = textSnapshot,
+                            images = imagesSnapshot,
+                            workspacePath = workspacePath(),
+                            onError = ::onError,
+                        ))
+                    }
+                }.onSuccess { accepted ->
+                    if (accepted && !failed) {
+                        // A steer RPC can finish after the user starts drafting the next message.
+                        if (inputText == textSnapshot) inputText = ""
+                        pendingImages.removeAll { image -> imagesSnapshot.any { it === image } }
+                        if (steer) composerFeedback = "已追加引导。"
+                    }
+                }.onFailure(::onError)
+            } finally {
+                submitting = false
+            }
+        }
+    }
+
     fun syncModelAndEffortState() {
-        authStatus = runtimeEnvManager.authManager.currentAuthStatus()
-        selectedModelId = secretStore.selectedModelId
-        thirdPartyConfig = secretStore.thirdPartyApiConfig
-        selectedEffort = ReasoningEffortLevel.fromCliValue(secretStore.selectedEffortLevel)
+        authStatus = auth.currentAuthStatus()
+        selectedModelId = models.selectedModelId
+        thirdPartyConfig = auth.thirdPartyApiConfig
+        selectedEffort = models.selectedEffort
     }
 
     LaunchedEffect(Unit) {
@@ -141,13 +380,18 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
         onDispose { owner?.lifecycle?.removeObserver(observer) }
     }
 
-    // Connect lazily on first entry into ChatScreen when binary & auth are ready
-    LaunchedEffect(controller) {
-        if (uiState.connectionState == SessionRepository.ConnectionState.DISCONNECTED &&
-            runtimeEnvManager.binaryManager.isInstalled() &&
-            runtimeEnvManager.authManager.currentAuthStatus().isAuthenticated
-        ) {
-            controller.ensureConnectedAndSessionReady()
+    LaunchedEffect(activeEngine) {
+        val connect = ChatAdaptivePolicy.shouldAutoConnect(
+            connectionState = activeEngine.state.value.connectionState,
+            isLocalEngine = activeEngine.kind.isLocal,
+            isLocalBinaryInstalled = binary?.isInstalled() == true,
+            isAuthenticated = authStatus.isAuthenticated,
+            hasRemoteEndpoint = remoteEndpoint != null,
+        )
+        if (connect) {
+            onEngine { it.ensureConnected(workspacePath()) }.onFailure {
+                composerFeedback = "连接失败：${it.message}"
+            }
         }
     }
 
@@ -156,14 +400,14 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
     LaunchedEffect(lastEntry?.entryId) {
         val last = lastEntry ?: return@LaunchedEffect
         val visibleEnd = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index
-        if (last is SessionRepository.TimelineEntry.UserMessage ||
+        if (last is UnifiedTimelineEntry.UserMessage ||
             visibleEnd == null || visibleEnd >= uiState.timeline.lastIndex - 1
         ) {
             listState.scrollToItem(uiState.timeline.lastIndex)
         }
     }
 
-    val streamingEntry = (lastEntry as? SessionRepository.TimelineEntry.AgentMessage)?.takeIf { it.isStreaming }
+    val streamingEntry = (lastEntry as? UnifiedTimelineEntry.AgentMessage)?.takeIf { it.isStreaming }
     LaunchedEffect(streamingEntry?.entryId) {
         val id = streamingEntry?.entryId ?: return@LaunchedEffect
         var previousHeight = 0
@@ -208,38 +452,35 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.heightIn(max = availableHeight * 0.4f)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Text(
-                        text = uiState.activeSessionTitle?.takeIf { it.isNotBlank() } ?: "AgyDroid",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = EvanesciaPalette.FrostText,
-                    )
-                    Text(
-                        text = "${connectionBadge(uiState.connectionState)} ${uiState.connectionMessage}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = when (uiState.connectionState) {
-                            SessionRepository.ConnectionState.READY -> EvanesciaPalette.SakuraSoft
-                            SessionRepository.ConnectionState.CRASH_CIRCUIT_OPEN,
-                            SessionRepository.ConnectionState.INCOMPATIBLE_PROTOCOL -> MaterialTheme.colorScheme.error
-                            else -> MaterialTheme.colorScheme.onSurfaceVariant
-                        },
+                    ChatEngineHeader(
+                        title = uiState.activeSessionTitle?.takeIf { it.isNotBlank() }
+                            ?: ChatAdaptivePolicy.defaultHeaderTitle(hostFacade.productProfile, activeEngine.kind),
+                        mode = topBarMode,
+                        connectionState = uiState.connectionState,
+                        connectionMessage = uiState.connectionMessage,
+                        rateLimit = uiState.rateLimit?.takeIf { uiState.capabilities.supportsRateLimitTelemetry },
+                        remoteEndpoint = remoteEndpoint,
+                        probing = probing,
+                        onProbe = if (remoteCapability != null) ::probeLatency else null,
+                        onSwitch = ::switchEngine,
                     )
 
-                    val activeModelBadge = ModelAndEffortCatalog.formatActiveModelBadge(
-                        authMode = authStatus.mode,
-                        selectedModelId = selectedModelId,
-                        thirdPartyConfig = thirdPartyConfig,
-                        acpModelOption = uiState.modelConfigOption,
-                    )
+                    val activeModelBadge = remember(authStatus.mode, selectedModelId, thirdPartyConfig, uiState.modelConfigOption) {
+                        models.formatActiveModelBadge(uiState.modelConfigOption)
+                    }
 
-                    FlowRow(
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
                         FeiyingOutlinedButton(
-                            enabled = uiState.turnPhase == SessionRepository.TurnPhase.IDLE,
+                            enabled = uiState.turnPhase == TurnPhase.IDLE,
                             highlighted = true,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                             onClick = {
@@ -251,7 +492,7 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
                         }
 
                         FeiyingOutlinedButton(
-                            enabled = uiState.turnPhase == SessionRepository.TurnPhase.IDLE,
+                            enabled = uiState.turnPhase == TurnPhase.IDLE,
                             highlighted = selectedEffort != ReasoningEffortLevel.DEFAULT,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                             onClick = {
@@ -263,11 +504,11 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
                         }
 
                         FeiyingOutlinedButton(
-                            enabled = uiState.turnPhase == SessionRepository.TurnPhase.IDLE,
+                            enabled = uiState.turnPhase == TurnPhase.IDLE,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                             onClick = {
                                 scope.launch {
-                                    controller.startNewSession().onFailure { err ->
+                                    onEngine { it.startNewSession(workspacePath()) }.onFailure { err ->
                                         composerFeedback = "新建会话失败：${err.message}"
                                     }
                                 }
@@ -278,11 +519,11 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
 
                         if (uiState.supportsHistoryLoad) {
                             FeiyingOutlinedButton(
-                                enabled = uiState.turnPhase == SessionRepository.TurnPhase.IDLE,
+                                enabled = uiState.turnPhase == TurnPhase.IDLE,
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                                 onClick = {
                                     scope.launch {
-                                        controller.refreshAvailableSessions().onSuccess {
+                                        onEngine { it.listSessions(workspacePath()) }.onSuccess {
                                             showHistoryDialog = true
                                         }.onFailure { composerFeedback = "读取历史会话失败：${it.message}" }
                                     }
@@ -292,14 +533,14 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
                             }
                         }
 
-                        if (uiState.connectionState != SessionRepository.ConnectionState.READY &&
-                            uiState.connectionState != SessionRepository.ConnectionState.CONNECTING
+                        if (uiState.connectionState != ConnectionState.READY &&
+                            uiState.connectionState != ConnectionState.CONNECTING
                         ) {
                             FeiyingBladeButton(
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                                 onClick = {
                                     scope.launch {
-                                        controller.manualReconnect().onFailure { err ->
+                                        onEngine { it.manualReconnect(workspacePath()) }.onFailure { err ->
                                             composerFeedback = "重连失败：${err.message}"
                                         }
                                     }
@@ -332,19 +573,31 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
                         }
                     }
 
+                    val reviewCapability = activeEngine.reviewAndHistoryCapability
+                    if (ChatAdaptivePolicy.shouldShowQuickActions(uiState.capabilities, reviewCapability != null)) {
+                        CodexQuickActionsBar(
+                            capabilities = uiState.capabilities,
+                            enabled = uiState.turnPhase == TurnPhase.IDLE &&
+                                uiState.connectionState == ConnectionState.READY && !quickActionRunning && !switching,
+                            onReview = { spec -> quickAction("代码审查", "已启动代码审查。") { startCodeReview(spec) } },
+                            onFork = { quickAction("Fork", "已创建并切换到分支会话。") { forkCurrentSession() } },
+                            onCompact = { quickAction("Compact", "已请求压缩当前会话上下文。") { compactCurrentSession() } },
+                            onRevert = { quickAction("Revert", "已撤销上一轮变更。") { revertLastTurn() } },
+                        )
+                    }
                     RulerTickDivider()
                 }
             }
 
-        if (uiState.turnPhase != SessionRepository.TurnPhase.IDLE ||
-            uiState.connectionState == SessionRepository.ConnectionState.CONNECTING
+        if (uiState.turnPhase != TurnPhase.IDLE ||
+            uiState.connectionState == ConnectionState.CONNECTING
         ) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
 
         // ==================== Incompatible Protocol / 60s 3-Crash Circuit Breaker Card ====================
-        if (uiState.connectionState == SessionRepository.ConnectionState.INCOMPATIBLE_PROTOCOL ||
-            uiState.connectionState == SessionRepository.ConnectionState.CRASH_CIRCUIT_OPEN
+        if (uiState.connectionState == ConnectionState.INCOMPATIBLE_PROTOCOL ||
+            uiState.connectionState == ConnectionState.CRASH_CIRCUIT_OPEN
         ) {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
@@ -353,11 +606,12 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
                     .padding(horizontal = 16.dp, vertical = 8.dp),
             ) {
                 Column(
-                    modifier = Modifier.padding(12.dp),
+                    modifier = Modifier.heightIn(max = availableHeight * 0.25f)
+                        .verticalScroll(rememberScrollState()).padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = uiState.connectionMessage,
+                        text = ChatAdaptivePolicy.redactStatus(uiState.connectionMessage),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onErrorContainer,
                     )
@@ -367,24 +621,25 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
                     ) {
                         Button(
                             onClick = {
-                                scope.launch { controller.manualReconnect() }
+                                scope.launch { onEngine { it.manualReconnect(workspacePath()) } }
                             },
                         ) {
                             Text("重置熔断并手动重连")
                         }
-                        if (uiState.canRollbackBinary) {
+                        if (uiState.canRollbackBinary && rollback != null) {
+                            val backupLabel = binary?.backupLabel ?: "上一可用版本"
                             OutlinedButton(
                                 onClick = {
                                     scope.launch {
-                                        controller.rollbackBinaryAndReconnect().onSuccess {
-                                            composerFeedback = "已成功回滚至上一可用版本 agy.bak 并重新连接。"
+                                        onEngine { rollback.rollbackBinaryAndReconnect(workspacePath()) }.onSuccess {
+                                            composerFeedback = "已回滚至 $backupLabel 并重新连接。"
                                         }.onFailure { err ->
                                             composerFeedback = "回滚重连失败：${err.message}"
                                         }
                                     }
                                 },
                             ) {
-                                Text("回滚至上一版 agy.bak")
+                                Text("回滚至 $backupLabel")
                             }
                         }
                     }
@@ -412,12 +667,12 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
-                                text = "开始与 Antigravity 对话",
+                                text = "开始与 ${activeEngine.kind.displayName} 对话",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = EvanesciaPalette.SakuraSoft,
                             )
                             Text(
-                                text = "当前工作区：${uiState.workspacePath.ifBlank { runtimeEnvManager.paths.defaultWorkspaceDir.path }}",
+                                text = "当前工作区：${uiState.workspacePath.ifBlank { workspacePath() }}",
                                 style = MaterialTheme.typography.bodySmall,
                             )
                         }
@@ -432,11 +687,11 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
                 // Selection must not span recycled LazyColumn items.
                 SelectionContainer {
                     when (entry) {
-                        is SessionRepository.TimelineEntry.UserMessage -> UserMessageBubble(entry)
-                        is SessionRepository.TimelineEntry.AgentMessage -> AgentMessageBubble(entry)
-                        is SessionRepository.TimelineEntry.ToolCallCard -> ToolCallTimelineCard(entry)
-                        is SessionRepository.TimelineEntry.PlanCard -> PlanTimelineCard(entry)
-                        is SessionRepository.TimelineEntry.SystemBanner -> SystemBannerCard(entry)
+                        is UnifiedTimelineEntry.UserMessage -> UserMessageBubble(entry)
+                        is UnifiedTimelineEntry.AgentMessage -> AgentMessageBubble(entry)
+                        is UnifiedTimelineEntry.ToolCallCard -> ToolCallTimelineCard(entry)
+                        is UnifiedTimelineEntry.PlanCard -> PlanTimelineCard(entry)
+                        is UnifiedTimelineEntry.SystemBanner -> SystemBannerCard(entry)
                     }
                 }
             }
@@ -448,55 +703,68 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(
-                modifier = Modifier.padding(12.dp),
+                modifier = Modifier.heightIn(max = availableHeight * 0.5f)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                composerFeedback?.let { msg ->
-                    Text(
-                        text = msg,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.tertiary,
-                    )
-                }
+                val steering = composerMode == ComposerActionMode.STEER_AND_STOP
+                val imageAllowed = uiState.connectionState != ConnectionState.READY || uiState.supportsImageInput
+                // Keep the stop button reachable when the keyboard leaves little room for the draft.
+                Column(
+                    modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    composerFeedback?.let { msg ->
+                        Text(
+                            text = remember(msg) { ChatAdaptivePolicy.redactStatus(msg) },
+                            modifier = Modifier.fillMaxWidth()
+                                .background(EvanesciaPalette.ArbiterGoldContainer, RoundedCornerShape(6.dp))
+                                .clickable { composerFeedback = null }
+                                .semantics { liveRegion = LiveRegionMode.Polite }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.tertiary,
+                        )
+                    }
 
-                if (uiState.connectionState == SessionRepository.ConnectionState.READY && !uiState.supportsImageInput) {
-                    Text(
-                        text = "当前 agy 版本不支持图片输入。",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+                    if (!imageAllowed) {
+                        Text(
+                            text = "当前引擎会话不支持图片输入。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
 
-                if (pendingImages.isNotEmpty()) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        pendingImages.forEachIndexed { idx, img ->
-                            AssistChip(
-                                onClick = { pendingImages.removeAt(idx) },
-                                label = {
-                                    Text("${img.fileName} (${img.compressedBytes / 1024}KB) ×")
-                                },
-                            )
+                    if (pendingImages.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            pendingImages.forEach { img ->
+                                AssistChip(
+                                    onClick = { pendingImages.remove(img) },
+                                    label = { Text("${img.fileName} (${img.compressedBytes / 1024}KB) ×") },
+                                )
+                            }
                         }
                     }
+
+                    OutlinedTextField(
+                        value = inputText,
+                        onValueChange = { inputText = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        maxLines = 5,
+                        placeholder = {
+                            Text(if (steering) "输入追加引导 (Steer) 指令，实时微调当前输出..." else "输入指令或问题...")
+                        },
+                    )
                 }
 
-                OutlinedTextField(
-                    value = inputText,
-                    onValueChange = { inputText = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    maxLines = 5,
-                    placeholder = { Text("输入指令或问题...") },
-                )
-
-                val imageAllowed = uiState.connectionState != SessionRepository.ConnectionState.READY ||
-                    uiState.supportsImageInput
-                val canSend = uiState.turnPhase == SessionRepository.TurnPhase.IDLE &&
-                    !compressingImage &&
+                val acceptsDraft = composerMode != ComposerActionMode.STOP_ONLY
+                val canSend = acceptsDraft && !compressingImage && !submitting && !switching &&
                     (imageAllowed || pendingImages.isEmpty()) &&
                     (inputText.isNotBlank() || pendingImages.isNotEmpty())
+                val buttonPadding = PaddingValues(horizontal = if (steering) 8.dp else 16.dp, vertical = 8.dp)
 
                 FlowRow(
                     modifier = Modifier.fillMaxWidth(),
@@ -504,45 +772,33 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     FeiyingOutlinedButton(
-                        enabled = imageAllowed && !compressingImage && uiState.turnPhase == SessionRepository.TurnPhase.IDLE,
+                        enabled = acceptsDraft && imageAllowed && !compressingImage,
+                        contentPadding = buttonPadding,
                         onClick = {
                             photoPickerLauncher.launch(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
                             )
                         },
                     ) {
-                        Text(if (compressingImage) "压缩中..." else "添加图片")
+                        Text(if (compressingImage) "压缩中..." else "添加图片", style = MaterialTheme.typography.labelMedium)
                     }
 
-                    if (uiState.turnPhase == SessionRepository.TurnPhase.IDLE) {
+                    if (acceptsDraft) {
                         FeiyingBladeButton(
                             enabled = canSend,
-                            onClick = {
-                                val textSnapshot = inputText
-                                val imagesSnapshot = pendingImages.toList()
-                                composerFeedback = null
-                                val accepted = controller.submitPrompt(
-                                    text = textSnapshot,
-                                    images = imagesSnapshot,
-                                ) { error ->
-                                    scope.launch {
-                                        composerFeedback = "发送失败：${SensitiveLogSanitizer.redact(error.message.orEmpty())}"
-                                    }
-                                }
-                                if (accepted) {
-                                    inputText = ""
-                                    pendingImages.clear()
-                                }
-                            },
+                            contentPadding = buttonPadding,
+                            onClick = { submitDraft(steering) },
                         ) {
-                            Text("发送")
+                            Text(if (steering) "追加引导 (Steer)" else "发送", style = MaterialTheme.typography.labelMedium)
                         }
-                    } else {
+                    }
+                    if (composerMode != ComposerActionMode.SEND) {
                         FeiyingBladeButton(
                             isDanger = true,
-                            onClick = { controller.cancelActiveTurn() },
+                            contentPadding = buttonPadding,
+                            onClick = { activeEngine.cancelActiveTurn() },
                         ) {
-                            Text("停止生成")
+                            Text("停止生成", style = MaterialTheme.typography.labelMedium)
                         }
                     }
                 }
@@ -551,13 +807,21 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
         }
     }
 
-    // ==================== Graded Permission Approval Dialog (5-Minute Timeout) ====================
-    uiState.pendingPermission?.let { prompt ->
+    uiState.pendingApproval?.let { prompt ->
         PermissionApprovalDialog(
             prompt = prompt,
-            onSelectOption = { optionId -> controller.submitPermissionOption(prompt.requestKey, optionId) },
-            onCancel = { controller.cancelPermissionPrompt(prompt.requestKey) },
+            onSelectOption = { optionId -> activeEngine.submitApprovalDecision(prompt.requestKey, optionId) },
+            onCancel = { activeEngine.cancelApprovalPrompt(prompt.requestKey) },
         )
+    }
+    uiState.pendingUserInput?.let { prompt ->
+        activeEngine.userInputCapability?.let { capability ->
+            UserInputPromptDialog(
+                prompt = prompt,
+                onSubmit = { answers -> capability.submitUserInputAnswers(prompt.requestKey, answers) },
+                onCancel = { capability.cancelUserInputPrompt(prompt.requestKey) },
+            )
+        }
     }
 
     // ==================== Session History Picker Dialog ====================
@@ -580,7 +844,7 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
                                     .clickable {
                                         showHistoryDialog = false
                                         scope.launch {
-                                            controller.loadHistorySession(session.sessionId).onFailure { err ->
+                                            onEngine { it.loadSession(session.sessionId, workspacePath()) }.onFailure { err ->
                                                 composerFeedback = "恢复会话失败：${err.message}"
                                             }
                                         }
@@ -611,25 +875,16 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
     // ==================== Model Selection Dialog ====================
     if (showModelDialog) {
         val choices = remember(authStatus.mode, thirdPartyConfig, uiState.modelConfigOption, cliDiscoveredModels) {
-            ModelAndEffortCatalog.buildMergedModelChoices(
-                authMode = authStatus.mode,
-                thirdPartyConfig = thirdPartyConfig,
-                acpModelOption = uiState.modelConfigOption,
-                cliDiscoveredModels = cliDiscoveredModels,
-            )
+            models.buildMergedModelChoices(uiState.modelConfigOption, cliDiscoveredModels)
         }
-        val activeValue = when {
-            authStatus.mode == io.evanescia.agydroid.core.runtime.AgyAuthManager.AuthMode.THIRD_PARTY_API ->
-                thirdPartyConfig?.modelId.orEmpty()
-            !uiState.modelConfigOption?.currentValue.isNullOrBlank() ->
-                uiState.modelConfigOption?.currentValue.orEmpty()
-            else -> selectedModelId.orEmpty()
-        }
+        val activeValue = uiState.modelConfigOption?.currentValue?.trim()?.takeIf { it.isNotEmpty() }
+            ?: thirdPartyConfig?.modelId?.trim()?.takeIf { authStatus.mode == AuthMode.THIRD_PARTY_API && it.isNotEmpty() }
+            ?: selectedModelId.orEmpty()
         var customModelInput by remember { mutableStateOf("") }
 
         AlertDialog(
             onDismissRequest = { showModelDialog = false },
-            title = { Text("选择对话与 CLI 模型") },
+            title = { Text("选择对话模型") },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -646,13 +901,18 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
                         onClick = {
                             probingCliModels = true
                             scope.launch {
-                                cliDiscoveredModels = runtimeEnvManager.queryCliAvailableModels()
-                                probingCliModels = false
+                                try {
+                                    onEngine { Result.success(models.queryAvailableModels()) }
+                                        .onSuccess { cliDiscoveredModels = it }
+                                        .onFailure { composerFeedback = "刷新模型失败：${it.message}" }
+                                } finally {
+                                    probingCliModels = false
+                                }
                             }
                         },
                     ) {
                         Text(
-                            if (probingCliModels) "正在探测 CLI 模型列表..." else "刷新 CLI 可用模型 (agy models)",
+                            if (probingCliModels) "正在刷新模型列表..." else "刷新可用模型",
                             style = MaterialTheme.typography.labelMedium,
                         )
                     }
@@ -672,7 +932,7 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
                                 .clickable {
                                     showModelDialog = false
                                     scope.launch {
-                                        controller.selectModel(item.value).onSuccess { msg ->
+                                        onEngine { it.selectModel(item.value) }.onSuccess { msg ->
                                             syncModelAndEffortState()
                                             composerFeedback = msg
                                         }.onFailure { err ->
@@ -704,7 +964,7 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
                         onValueChange = { customModelInput = it },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
-                        label = { Text("自定义模型 ID (如 gemini-4-neon-xhigh / deepseek-reasoner)") },
+                        label = { Text("自定义模型 ID") },
                     )
                     if (customModelInput.isNotBlank()) {
                         FeiyingBladeButton(
@@ -712,7 +972,7 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
                                 val target = customModelInput.trim()
                                 showModelDialog = false
                                 scope.launch {
-                                    controller.selectModel(target).onSuccess { msg ->
+                                    onEngine { it.selectModel(target) }.onSuccess { msg ->
                                         syncModelAndEffortState()
                                         composerFeedback = msg
                                     }.onFailure { err ->
@@ -745,11 +1005,13 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = "设置将用于聊天和终端，实际可选档位取决于模型。",
+                        text = if (hostFacade.productProfile == ProductProfile.CODEX_REMOTE_ONLY) {
+                            "设置将用于远程聊天，实际可选档位取决于模型。"
+                        } else "设置将用于聊天和终端，实际可选档位取决于模型。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    ReasoningEffortLevel.entries.forEach { level ->
+                    models.effortLevels.forEach { level ->
                         val isSelected = level == selectedEffort
                         Card(
                             colors = CardDefaults.cardColors(
@@ -764,7 +1026,7 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
                                 .clickable {
                                     showEffortDialog = false
                                     scope.launch {
-                                        controller.selectEffortLevel(level).onSuccess { msg ->
+                                        onEngine { it.selectEffort(level.cliValue) }.onSuccess { msg ->
                                             syncModelAndEffortState()
                                             composerFeedback = msg
                                         }.onFailure { err ->
@@ -802,9 +1064,10 @@ fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
 }
 
 @Composable
-private fun CopyButton(text: String, label: String = "复制") {
+internal fun CopyButton(text: String, label: String = "复制") {
     val content = copyableText(text) ?: return
     val context = LocalContext.current
+    val export = LocalExport.current
     var feedback by remember { mutableStateOf<String?>(null) }
     var attempt by remember { mutableLongStateOf(0L) }
     LaunchedEffect(attempt) {
@@ -817,12 +1080,12 @@ private fun CopyButton(text: String, label: String = "复制") {
         TextButton(
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             onClick = {
-                feedback = try {
+                feedback = copyOrExport(content, copy = { value ->
                     checkNotNull(context.getSystemService(ClipboardManager::class.java))
-                        .setPrimaryClip(ClipData.newPlainText("AgyDroid", content))
-                    "已复制"
-                } catch (_: RuntimeException) {
-                    "复制失败"
+                        .setPrimaryClip(ClipData.newPlainText("对话内容", value))
+                }, export = export)
+                if (feedback != "已复制") {
+                    Toast.makeText(context, feedback, Toast.LENGTH_SHORT).show()
                 }
                 attempt++
             },
@@ -831,7 +1094,7 @@ private fun CopyButton(text: String, label: String = "复制") {
 }
 
 @Composable
-private fun UserMessageBubble(entry: SessionRepository.TimelineEntry.UserMessage) {
+private fun UserMessageBubble(entry: UnifiedTimelineEntry.UserMessage) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.End,
@@ -865,7 +1128,7 @@ private fun UserMessageBubble(entry: SessionRepository.TimelineEntry.UserMessage
 }
 
 @Composable
-private fun AgentMessageBubble(entry: SessionRepository.TimelineEntry.AgentMessage) {
+private fun AgentMessageBubble(entry: UnifiedTimelineEntry.AgentMessage) {
     val parsedDoc = remember(entry.entryId, entry.text) {
         MarkdownBlockParser.parse(entry.text)
     }
@@ -982,7 +1245,7 @@ private fun AgentMessageBubble(entry: SessionRepository.TimelineEntry.AgentMessa
 }
 
 @Composable
-private fun ToolCallTimelineCard(entry: SessionRepository.TimelineEntry.ToolCallCard) {
+private fun ToolCallTimelineCard(entry: UnifiedTimelineEntry.ToolCallCard) {
     var expanded by remember(entry.entryId) { mutableStateOf(false) }
 
     Card(
@@ -1008,7 +1271,20 @@ private fun ToolCallTimelineCard(entry: SessionRepository.TimelineEntry.ToolCall
                     style = MaterialTheme.typography.labelSmall,
                 )
             }
-            entry.detailText?.takeIf { it.isNotBlank() }?.let { details ->
+            entry.unifiedDiff?.takeIf { it.isNotBlank() }?.let { diff ->
+                var showDiff by remember(entry.entryId) { mutableStateOf(false) }
+                val document = remember(diff) { UnifiedDiffParser.parse(diff) }
+                DisableSelection {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { showDiff = !showDiff }, modifier = Modifier.weight(1f)) {
+                            Text("${if (showDiff) "收起" else "展开"}补丁  +${document.addedCount} -${document.removedCount}")
+                        }
+                        CopyButton(diff, "复制补丁")
+                    }
+                }
+                if (showDiff) UnifiedDiffBlock(document)
+            }
+            entry.detailText?.takeIf { it.isNotBlank() && it != entry.unifiedDiff }?.let { details ->
                 DisableSelection {
                     TextButton(onClick = { expanded = !expanded }) {
                         Text(if (expanded) "收起详情" else "展开详情")
@@ -1028,13 +1304,13 @@ private fun ToolCallTimelineCard(entry: SessionRepository.TimelineEntry.ToolCall
 }
 
 @Composable
-private fun PlanTimelineCard(entry: SessionRepository.TimelineEntry.PlanCard) {
+private fun PlanTimelineCard(entry: UnifiedTimelineEntry.PlanCard) {
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(text = "执行计划", style = MaterialTheme.typography.titleSmall)
+            DisableSelection { Text(text = "执行计划", style = MaterialTheme.typography.titleSmall) }
             val plan = remember(entry.entries) { planText(entry.entries) }
             Text(text = plan, style = MaterialTheme.typography.bodySmall)
             CopyButton(plan, "复制计划")
@@ -1043,7 +1319,7 @@ private fun PlanTimelineCard(entry: SessionRepository.TimelineEntry.PlanCard) {
 }
 
 @Composable
-private fun SystemBannerCard(entry: SessionRepository.TimelineEntry.SystemBanner) {
+private fun SystemBannerCard(entry: UnifiedTimelineEntry.SystemBanner) {
     val container = if (entry.severity == "error") {
         MaterialTheme.colorScheme.errorContainer
     } else {
@@ -1064,109 +1340,8 @@ private fun SystemBannerCard(entry: SessionRepository.TimelineEntry.SystemBanner
             color = contentColor,
             modifier = Modifier.padding(12.dp),
         )
+        CopyButton(entry.text, "复制")
     }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun PermissionApprovalDialog(
-    prompt: SessionRepository.PendingPermissionPrompt,
-    onSelectOption: (String) -> Unit,
-    onCancel: () -> Unit,
-) {
-    var remainingSeconds by remember(prompt.requestKey) {
-        mutableLongStateOf(((prompt.expiresAtEpochMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L))
-    }
-
-    LaunchedEffect(prompt.requestKey) {
-        while (true) {
-            val remMs = prompt.expiresAtEpochMs - System.currentTimeMillis()
-            if (remMs <= 0L) {
-                remainingSeconds = 0L
-                onCancel()
-                break
-            }
-            remainingSeconds = remMs / 1000L
-            delay(1_000L)
-        }
-    }
-
-    val mins = remainingSeconds / 60L
-    val secs = remainingSeconds % 60L
-    val isHighRisk = prompt.kind in setOf("execute", "delete", "move")
-
-    AlertDialog(
-        onDismissRequest = onCancel,
-        title = {
-            Text(if (isHighRisk) "高风险工具调用审批" else "工具操作权限审批")
-        },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = "${toolKindBadge(prompt.kind)} ${prompt.title}",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = if (isHighRisk) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
-                )
-                prompt.toolName?.let { name ->
-                    Text(text = "工具标识：$name", style = MaterialTheme.typography.labelSmall)
-                }
-                if (prompt.locations.isNotEmpty()) {
-                    Text(
-                        text = "目标路径：\n" + prompt.locations.joinToString("\n") { it.path },
-                        fontFamily = FontFamily.Monospace,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-                prompt.detailPreview?.let { preview ->
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(6.dp))
-                            .padding(8.dp),
-                    ) {
-                        Text(
-                            text = preview,
-                            fontFamily = FontFamily.Monospace,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                }
-                Text(
-                    text = "超时自动取消倒计时：%d:%02d".format(mins, secs),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    prompt.options.forEach { opt ->
-                        when (opt.kind) {
-                            "allow_once" -> FeiyingBladeButton(onClick = { onSelectOption(opt.optionId) }) {
-                                Text("允许一次")
-                            }
-                            "allow_always" -> FeiyingOutlinedButton(onClick = { onSelectOption(opt.optionId) }) {
-                                Text("始终允许")
-                            }
-                            "reject_once", "reject_always" -> FeiyingOutlinedButton(onClick = { onSelectOption(opt.optionId) }) {
-                                Text(if (opt.kind == "reject_once") "拒绝一次" else "始终拒绝")
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {},
-        dismissButton = {
-            TextButton(onClick = onCancel) {
-                Text("取消 / 拒绝")
-            }
-        },
-    )
 }
 
 private fun renderInlineMarkdown(raw: String): AnnotatedString = buildAnnotatedString {
@@ -1205,16 +1380,7 @@ private fun renderInlineMarkdown(raw: String): AnnotatedString = buildAnnotatedS
     }
 }
 
-private fun connectionBadge(state: SessionRepository.ConnectionState): String =
-    when (state) {
-        SessionRepository.ConnectionState.READY -> "[在线]"
-        SessionRepository.ConnectionState.CONNECTING -> "[握手中]"
-        SessionRepository.ConnectionState.CRASH_CIRCUIT_OPEN -> "[已熔断]"
-        SessionRepository.ConnectionState.INCOMPATIBLE_PROTOCOL -> "[版本不兼容]"
-        SessionRepository.ConnectionState.DISCONNECTED -> "[未连接]"
-    }
-
-private fun toolKindBadge(kind: String): String =
+internal fun toolKindBadge(kind: String): String =
     when (kind) {
         "read" -> "[读取]"
         "edit" -> "[编辑]"
@@ -1230,7 +1396,7 @@ private fun toolKindBadge(kind: String): String =
 private fun toolStatusLabel(status: String): String =
     when (status) {
         "pending" -> "等待中"
-        "in_progress" -> "执行中"
+        "in_progress", "inProgress" -> "执行中"
         "completed" -> "已完成"
         "cancelled" -> "已取消"
         "interrupted" -> "异常中断待确认"

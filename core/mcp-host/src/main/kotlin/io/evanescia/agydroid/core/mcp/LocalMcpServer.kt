@@ -61,6 +61,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
+sealed interface DirectToolContentItem {
+    data class Text(val text: String) : DirectToolContentItem
+    data class Image(val mimeType: String, val base64Data: String) : DirectToolContentItem
+}
+
+data class DirectToolCallResult(val isError: Boolean, val content: List<DirectToolContentItem>)
+
 /**
  * Host-resident MCP `2025-03-26` Streamable HTTP server bound strictly to `127.0.0.1`
  * at `/mcp/<secret-token>`, injected dynamically via ACP `session/new` / `session/load`.
@@ -185,8 +192,8 @@ class LocalMcpServer(
     private var activeEndpoint: RunningMcpEndpoint? = null
 
     /**
-     * Test-only hook invoked after candidate JSON/SSE payload serialization completes and
-     * immediately before entering the linearized HTTP commit lock, enabling deterministic
+     * Test-only hook invoked after candidate payload preparation and
+     * immediately before entering the linearized commit lock, enabling deterministic
      * verification of revocations occurring during large Base64 screenshot serialization.
      */
     @Volatile
@@ -207,7 +214,103 @@ class LocalMcpServer(
 
     fun currentEndpoint(): RunningMcpEndpoint? = activeEndpoint
 
-    fun onTurnBoundary(abortDrivers: Boolean = true) {
+    /** Direct sessions share the guard and driver queue, but are never accepted as HTTP credentials. */
+    fun openDirectSession(): String {
+        val id = DIRECT_SESSION_PREFIX + generateRandomHexToken(16)
+        securityGuard.withStateTransitionLock {
+            check(!securityGuard.isHalted) { "Cannot open a direct session while halted" }
+            check(activeSessionIds.add(id))
+        }
+        return id
+    }
+
+    suspend fun closeDirectSession(sessionId: String) {
+        if (sessionId.startsWith(DIRECT_SESSION_PREFIX)) deleteSession(sessionId)
+    }
+
+    private suspend fun deleteSession(sessionId: String): Boolean {
+        val targets = securityGuard.withStateTransitionLock {
+            val removed = activeSessionIds.remove(sessionId)
+            approvedLeasesBySession.remove(sessionId)
+            if (!removed) return false
+            inFlightRequests.values.filter { it.key.mcpSessionId == sessionId }.also { matches ->
+                matches.forEach { it.cancelledBySessionDelete.set(true) }
+            }
+        }
+        // Finish scoped teardown even if the caller disconnects during deletion.
+        withContext(NonCancellable) {
+            targets.forEach { cancelSpecificInFlightRequest(it, bySessionDelete = true) }
+        }
+        return true
+    }
+
+    private fun captureArrival(sessionId: String?) = securityGuard.withStateTransitionLock {
+        HttpRequestAuthEnvelope(
+            sessionIdAtArrival = sessionId,
+            turnActiveAtArrival = securityGuard.isPromptTurnActive,
+            turnIdAtArrival = securityGuard.activeTurnId,
+            haltEpochAtArrival = securityGuard.haltEpoch,
+            haltedAtArrival = securityGuard.isHalted,
+            authModeAtArrival = securityGuard.currentAuthorizationMode(),
+            authEpochAtArrival = securityGuard.authEpoch,
+        )
+    }
+
+    suspend fun executeDirectToolCall(
+        sessionId: String,
+        callId: String,
+        toolName: String,
+        arguments: JsonObject,
+        expectedTurnId: Long? = null,
+    ): DirectToolCallResult {
+        val arrival = captureArrival(sessionId)
+        // A remote callback may have been suspended since the engine checked its turn owner.
+        if (expectedTurnId != null && arrival.turnIdAtArrival != expectedTurnId && !arrival.haltedAtArrival) {
+            return directError("[NO_ACTIVE_TURN] Device turn changed before admission")
+        }
+        if (!sessionId.startsWith(DIRECT_SESSION_PREFIX)) {
+            return directError("[SESSION_TERMINATED] Unknown direct session")
+        }
+        // Every direct call must have a cancellable, session-scoped registration.
+        if (callId.isEmpty()) return directError("[INVALID_ARGUMENTS] Missing tool call ID")
+        val reply = prepareToolCall(JsonPrimitive(callId), sessionId, toolName.trim(), arguments, arrival)
+        val committed = try {
+            // The candidate already contains the encoded image. Avoid copying it through a wire string.
+            onAfterSerializeBeforeCommitHook?.invoke()
+            commitReplies(listOf(reply)).single() ?: reply.payload
+        } catch (failure: Throwable) {
+            securityGuard.withStateTransitionLock {
+                reply.inFlightRecord?.let { inFlightRequests.remove(it.key, it) }
+            }
+            throw failure
+        }
+        return parseDirectResult(committed)
+    }
+
+    private fun parseDirectResult(committed: JsonObject): DirectToolCallResult {
+        val result = committed["result"] as? JsonObject
+        if (result == null) {
+            val error = committed["error"] as? JsonObject
+            return directError(error?.get("message")?.jsonPrimitive?.contentOrNull ?: "MCP tool call failed")
+        }
+        val content = (result["content"] as? JsonArray).orEmpty().mapNotNull { element ->
+            val item = element as? JsonObject ?: return@mapNotNull null
+            when (item["type"]?.jsonPrimitive?.contentOrNull) {
+                "text" -> DirectToolContentItem.Text(item.getValue("text").jsonPrimitive.content)
+                "image" -> DirectToolContentItem.Image(
+                    item.getValue("mimeType").jsonPrimitive.content,
+                    item.getValue("data").jsonPrimitive.content,
+                )
+                else -> null
+            }
+        }
+        return DirectToolCallResult(result["isError"]?.jsonPrimitive?.booleanOrNull != false, content)
+    }
+
+    private fun directError(message: String) = DirectToolCallResult(true, listOf(DirectToolContentItem.Text(message)))
+
+    /** Returns true when the caller must finish driver cancellation outside its session lock. */
+    fun onTurnBoundary(abortDrivers: Boolean = true): Boolean {
         val activeTurnNow: Long? = securityGuard.withStateTransitionLock {
             val activeNow = if (securityGuard.isPromptTurnActive) securityGuard.activeTurnId else null
             approvedLeasesBySession.entries.removeIf { (_, lease) ->
@@ -222,15 +325,16 @@ class LocalMcpServer(
         }
         deviceRouter.displayScaler.clearLatestViewport()
         if (!abortDrivers) {
-            // The stop pipeline owns unconditional Tier 2 cleanup. Queue revocation must not
-            // wait behind another request currently reaping a privileged child.
+            var pending = false
             for (request in inFlightRequests.values) {
                 if (request.cancelledByTurnEnd.get()) {
-                    request.driverCleanupExecuted.set(true)
-                    request.job.cancel(CancellationException("Emergency halt"))
+                    if (request.driverCleanupExecuted.compareAndSet(false, true) && request.ownsDriverNow) {
+                        pending = true
+                    }
+                    request.job.cancel(CancellationException("Prompt turn ended or changed"))
                 }
             }
-            return
+            return pending
         }
         driverKillLock.withLock {
             var shouldAbortDriver = false
@@ -247,6 +351,7 @@ class LocalMcpServer(
                 deviceRouter.abortActiveDriverProcessesSync()
             }
         }
+        return false
     }
 
     fun invalidateAllSessions() {
@@ -256,6 +361,10 @@ class LocalMcpServer(
             for ((_, inflight) in inFlightRequests) {
                 inflight.cancelledBySessionDelete.set(true)
             }
+        }
+        if (securityGuard.isHalted) {
+            onTurnBoundary(abortDrivers = false)
+            return
         }
         driverKillLock.withLock {
             var shouldAbortDriver = false
@@ -285,6 +394,7 @@ class LocalMcpServer(
             }
         }
         target.job.cancel(CancellationException("Scoped MCP request cancellation"))
+        if (securityGuard.isHalted && target.driverCleanupExecuted.get()) return
 
         // Acquire `target.driverTeardownMutex` so any driver subprocess kill on `target`'s bound
         // controller completes strictly BEFORE `target`'s `finally` block can release `toolExecutionMutex`!
@@ -337,7 +447,7 @@ class LocalMcpServer(
         authorizationHeader = "Bearer ${generateRandomHexToken(32)}"
         invalidateAllSessions()
         try {
-            deviceRouter.cancelAllActiveDriverOperations()
+            if (!securityGuard.isHalted) deviceRouter.cancelAllActiveDriverOperations()
         } finally {
             srv?.stop(gracePeriodMillis = 100L, timeoutMillis = 400L)
         }
@@ -369,28 +479,9 @@ class LocalMcpServer(
                     call.respondText("Missing required Mcp-Session-Id header", status = HttpStatusCode.BadRequest)
                     return@delete
                 }
-                val (removed, sessionTargets) = securityGuard.withStateTransitionLock {
-                    val wasRemoved = activeSessionIds.remove(sessionId)
-                    approvedLeasesBySession.remove(sessionId)
-                    val targets = if (wasRemoved) {
-                        inFlightRequests.values.filter { it.key.mcpSessionId == sessionId }.also { list ->
-                            for (req in list) {
-                                req.cancelledBySessionDelete.set(true)
-                            }
-                        }
-                    } else {
-                        emptyList()
-                    }
-                    wasRemoved to targets
-                }
-                if (!removed) {
+                if (sessionId.startsWith(DIRECT_SESSION_PREFIX) || !deleteSession(sessionId)) {
                     call.respondText("Unknown or expired Mcp-Session-Id", status = HttpStatusCode.NotFound)
                     return@delete
-                }
-                // Cancel only in-flight requests owned by THIS terminated MCP session,
-                // waiting on each owned request's teardown barrier before handing off driver ownership!
-                for (inflight in sessionTargets) {
-                    cancelSpecificInFlightRequest(inflight, bySessionDelete = true)
                 }
                 call.respondBytes(ByteArray(0), status = HttpStatusCode.NoContent)
             }
@@ -399,7 +490,9 @@ class LocalMcpServer(
                 if (!validateLoopbackHeadersAndToken(call)) return@post
 
                 val providedSessionId = call.request.header(HEADER_MCP_SESSION_ID)?.trim()
-                if (providedSessionId != null && providedSessionId !in activeSessionIds) {
+                if (providedSessionId != null &&
+                    (providedSessionId.startsWith(DIRECT_SESSION_PREFIX) || providedSessionId !in activeSessionIds)
+                ) {
                     call.respondText("Unknown or expired Mcp-Session-Id", status = HttpStatusCode.NotFound)
                     return@post
                 }
@@ -407,17 +500,7 @@ class LocalMcpServer(
                 // Capture the initial authorization envelope ONCE right at HTTP POST arrival (before body
                 // streaming or batch iteration) so the entire single or JSON-RPC batch request is strictly
                 // pinned to the turn, halt epoch, and authorization mode present when the request arrived.
-                val arrivalEnvelope = securityGuard.withStateTransitionLock {
-                    HttpRequestAuthEnvelope(
-                        sessionIdAtArrival = providedSessionId,
-                        turnActiveAtArrival = securityGuard.isPromptTurnActive,
-                        turnIdAtArrival = securityGuard.activeTurnId,
-                        haltEpochAtArrival = securityGuard.haltEpoch,
-                        haltedAtArrival = securityGuard.isHalted,
-                        authModeAtArrival = securityGuard.currentAuthorizationMode(),
-                        authEpochAtArrival = securityGuard.authEpoch,
-                    )
-                }
+                val arrivalEnvelope = captureArrival(providedSessionId)
 
                 val rawBytes = try {
                     readBoundedRequestBytes(call, MAX_REQUEST_BODY_BYTES)
@@ -722,9 +805,6 @@ class LocalMcpServer(
         }
     }
 
-    private fun adjudicateReplyBeforeHttpCommit(reply: PreparedRpcReply): JsonObject =
-        computeCommitRevocationOverride(reply) ?: reply.payload
-
     private suspend fun handleSingleJsonRpcMessage(
         call: ApplicationCall,
         msg: JsonObject,
@@ -798,7 +878,7 @@ class LocalMcpServer(
                     )
                     put(
                         "instructions",
-                        "AgyDroid host V2 device control MCP server. Call `device_screenshot` or `device_ui_tree` first to bind the target window and viewport (`scaledWidth` x `scaledHeight`); `device_tap` and `device_swipe` require a valid observation on the current foreground window (including Activity/Dialog window identity) and display orientation. `device_input_text` requires a focused editable text field (non-password). Screenshot and UI tree inspection on AgyDroid itself (`io.evanescia.agydroid`), permission dialogs, root/Shizuku managers, and payment/password apps are blocked by host security policy; use `device_launch_app` to switch to a target app first.",
+                        "V2 device control MCP server. Call `device_screenshot` or `device_ui_tree` first to bind the target window and viewport (`scaledWidth` x `scaledHeight`); `device_tap` and `device_swipe` require a valid observation on the current foreground window (including Activity/Dialog window identity) and display orientation. `device_input_text` requires a focused editable text field (non-password). Screenshot, UI tree inspection and input on all AgyDroid and CodexDroid hosts, permission dialogs, root/Shizuku managers, and payment/password apps are blocked by host security policy; use `device_launch_app` to switch to a target app first.",
                     )
                 }
                 PreparedRpcReply(
@@ -858,224 +938,7 @@ class LocalMcpServer(
                 }
                 val toolName = paramsObj["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                 val argsObj = paramsObj["arguments"] as? JsonObject ?: JsonObject(emptyMap())
-                if (toolName.isEmpty()) {
-                    return PreparedRpcReply(
-                        reqId = reqId,
-                        payload = buildJsonRpcErrorObj(reqId, -32602, "Missing tool 'name' in tools/call"),
-                        boundSessionId = activeSid,
-                    )
-                }
-                val knownTool = DeviceToolRegistry.toolDescriptors.any { it.name == toolName }
-                if (!knownTool) {
-                    return PreparedRpcReply(
-                        reqId = reqId,
-                        payload = buildJsonRpcErrorObj(reqId, -32602, "Unknown device tool: '$toolName'"),
-                        boundSessionId = activeSid,
-                    )
-                }
-
-                val rpcKey = parseRpcRequestKey(activeSid, reqId)
-                val parentJob = currentCoroutineContext()[Job]
-                val reqJob = Job(parentJob)
-                // Pin every member of a batch (and every single request) strictly to the authorization
-                // envelope captured when the HTTP POST arrived — NEVER re-binding to a newly started turn,
-                // and NEVER overwriting an active turn's `inFlightRequests` entry with a stale batch tail item!
-                val initialTurnId = arrivalEnvelope.turnIdAtArrival
-                val initialHaltEpoch = arrivalEnvelope.haltEpochAtArrival
-                val candidateInFlight = rpcKey?.let {
-                    InFlightMcpRequest(
-                        key = it,
-                        turnIdAtStart = initialTurnId,
-                        job = reqJob,
-                    )
-                }
-
-                val preRegistrationFailure: PreparedRpcReply? = securityGuard.withStateTransitionLock {
-                    when {
-                        arrivalEnvelope.haltedAtArrival ||
-                            securityGuard.isHalted ||
-                            securityGuard.haltEpoch != initialHaltEpoch -> {
-                            evictLeaseIfMatchingTurn(activeSid, initialTurnId)
-                            PreparedRpcReply(
-                                reqId = reqId,
-                                payload = buildJsonRpcSuccessObj(
-                                    reqId,
-                                    buildToolErrorResult("HALTED", "Emergency stop circuit breaker is active"),
-                                ),
-                                isToolCall = true,
-                                toolName = toolName,
-                                boundSessionId = activeSid,
-                                boundTurnId = initialTurnId,
-                                boundHaltEpoch = initialHaltEpoch,
-                            )
-                        }
-
-                        arrivalEnvelope.authModeAtArrival == HostSecurityGuard.AuthorizationMode.DISABLED ||
-                            !securityGuard.isDeviceControlAuthorized -> {
-                            evictLeaseIfMatchingTurn(activeSid, initialTurnId)
-                            PreparedRpcReply(
-                                reqId = reqId,
-                                payload = buildJsonRpcSuccessObj(
-                                    reqId,
-                                    buildToolErrorResult("UNAUTHORIZED", "Host V2 device control switch is disabled"),
-                                ),
-                                isToolCall = true,
-                                toolName = toolName,
-                                boundSessionId = activeSid,
-                                boundTurnId = initialTurnId,
-                                boundHaltEpoch = initialHaltEpoch,
-                            )
-                        }
-
-                        activeSid !in activeSessionIds -> {
-                            approvedLeasesBySession.remove(activeSid)
-                            PreparedRpcReply(
-                                reqId = reqId,
-                                payload = buildJsonRpcSuccessObj(
-                                    reqId,
-                                    buildToolErrorResult("SESSION_TERMINATED", "MCP session is terminated"),
-                                ),
-                                isToolCall = true,
-                                toolName = toolName,
-                                boundSessionId = activeSid,
-                                boundTurnId = initialTurnId,
-                                boundHaltEpoch = initialHaltEpoch,
-                            )
-                        }
-
-                        !arrivalEnvelope.turnActiveAtArrival ||
-                            !securityGuard.isPromptTurnActive ||
-                            securityGuard.activeTurnId != initialTurnId -> {
-                            evictLeaseIfMatchingTurn(activeSid, initialTurnId)
-                            PreparedRpcReply(
-                                reqId = reqId,
-                                payload = buildJsonRpcSuccessObj(
-                                    reqId,
-                                    buildToolErrorResult(
-                                        "NO_ACTIVE_TURN",
-                                        "Prompt turn is inactive or changed since this HTTP request/batch started; stale tool execution is denied",
-                                    ),
-                                ),
-                                isToolCall = true,
-                                toolName = toolName,
-                                boundSessionId = activeSid,
-                                boundTurnId = initialTurnId,
-                                boundHaltEpoch = initialHaltEpoch,
-                            )
-                        }
-
-                        (arrivalEnvelope.authModeAtArrival == HostSecurityGuard.AuthorizationMode.OBSERVE_ONLY ||
-                            securityGuard.currentAuthorizationMode() == HostSecurityGuard.AuthorizationMode.OBSERVE_ONLY) &&
-                            !DeviceToolRegistry.isReadOnlyObservationTool(toolName) -> {
-                            PreparedRpcReply(
-                                reqId = reqId,
-                                payload = buildJsonRpcSuccessObj(
-                                    reqId,
-                                    buildToolErrorResult(
-                                        "READ_ONLY_MODE",
-                                        "Host V2 device control is in observe-only mode; mutating tool '$toolName' is denied",
-                                    ),
-                                ),
-                                isToolCall = true,
-                                toolName = toolName,
-                                boundSessionId = activeSid,
-                                boundTurnId = initialTurnId,
-                                boundHaltEpoch = initialHaltEpoch,
-                            )
-                        }
-
-                        rpcKey != null && candidateInFlight != null -> {
-                            val existing = inFlightRequests[rpcKey]
-                            val conflictInActiveTurn = existing != null &&
-                                existing.turnIdAtStart == initialTurnId &&
-                                !existing.cancelledBySessionDelete.get() &&
-                                !existing.cancelledByTurnEnd.get()
-                            if (conflictInActiveTurn) {
-                                PreparedRpcReply(
-                                    reqId = reqId,
-                                    payload = buildJsonRpcErrorObj(
-                                        reqId,
-                                        -32600,
-                                        "Duplicate in-flight JSON-RPC request id '${rpcKey.idValue}' on session",
-                                    ),
-                                    boundSessionId = activeSid,
-                                )
-                            } else {
-                                inFlightRequests[rpcKey] = candidateInFlight
-                                null
-                            }
-                        }
-
-                        else -> null
-                    }
-                }
-
-                if (preRegistrationFailure != null) {
-                    reqJob.complete()
-                    return preRegistrationFailure
-                }
-                val inFlight = candidateInFlight
-
-                val outcome = try {
-                    withContext(reqJob) {
-                        dispatchGuardedToolCall(
-                            mcpSessionId = activeSid,
-                            toolName = toolName,
-                            args = argsObj,
-                            inFlight = inFlight,
-                            arrivalEnvelope = arrivalEnvelope,
-                        )
-                    }
-                } catch (ce: CancellationException) {
-                    val errPayload = when {
-                        inFlight?.cancelledBySessionDelete?.get() == true || activeSid !in activeSessionIds ->
-                            buildToolErrorResult(
-                                "SESSION_TERMINATED",
-                                "MCP session was terminated while '$toolName' was in flight; result suppressed",
-                            )
-                        inFlight?.cancelledByTurnEnd?.get() == true ||
-                            !securityGuard.isPromptTurnActive ||
-                            securityGuard.activeTurnId != initialTurnId ->
-                            buildToolErrorResult(
-                                "NO_ACTIVE_TURN",
-                                "Active prompt turn ended or changed while '$toolName' was in flight; result suppressed",
-                            )
-                        inFlight?.cancelledByRequestCancel?.get() == true ->
-                            buildToolErrorResult(
-                                "REQUEST_CANCELLED",
-                                "Tool '$toolName' was cancelled by MCP notifications/cancelled",
-                            )
-                        else -> throw ce
-                    }
-                    DispatchedToolOutcome(
-                        result = errPayload,
-                        executedTurnId = initialTurnId,
-                        executedHaltEpoch = initialHaltEpoch,
-                    )
-                } finally {
-                    // NOTE: Do NOT remove `inFlight` from `inFlightRequests` here yet!
-                    // Keeping `inFlight` registered (with `ownsDriverNow = false`) until the linearized
-                    // HTTP commit lock in `commitAndRespondJsonOrSse` ensures `notifications/cancelled`
-                    // arriving *during* subsequent batch items or Base64 screenshot serialization still
-                    // marks `cancelledByRequestCancel = true` and suppresses the uncommitted response!
-                    reqJob.complete()
-                }
-
-                val provisional = PreparedRpcReply(
-                    reqId = reqId,
-                    payload = buildJsonRpcSuccessObj(reqId, outcome.result),
-                    isToolCall = true,
-                    toolName = toolName,
-                    observedPackages = outcome.observedPackages,
-                    boundSessionId = activeSid,
-                    boundTurnId = outcome.executedTurnId,
-                    boundHaltEpoch = outcome.executedHaltEpoch,
-                    boundAuthEpoch = arrivalEnvelope.authEpochAtArrival,
-                    cancelledByRequestFlag = inFlight?.cancelledByRequestCancel,
-                    inFlightRecord = inFlight,
-                )
-                // Adjudicate immediately AND preserve provenance for linearized HTTP commit-time adjudication!
-                provisional.copy(payload = adjudicateReplyBeforeHttpCommit(provisional))
+                prepareToolCall(reqId, activeSid, toolName, argsObj, arrivalEnvelope)
             }
 
             else -> PreparedRpcReply(
@@ -1084,6 +947,234 @@ class LocalMcpServer(
                 boundSessionId = mcpSessionId,
             )
         }
+    }
+
+    private suspend fun prepareToolCall(
+        reqId: JsonElement,
+        activeSid: String,
+        toolName: String,
+        argsObj: JsonObject,
+        arrivalEnvelope: HttpRequestAuthEnvelope,
+    ): PreparedRpcReply {
+        if (toolName.isEmpty()) {
+            return PreparedRpcReply(
+                reqId = reqId,
+                payload = buildJsonRpcErrorObj(reqId, -32602, "Missing tool 'name' in tools/call"),
+                boundSessionId = activeSid,
+            )
+        }
+        val knownTool = DeviceToolRegistry.toolDescriptors.any { it.name == toolName }
+        if (!knownTool) {
+            return PreparedRpcReply(
+                reqId = reqId,
+                payload = buildJsonRpcErrorObj(reqId, -32602, "Unknown device tool: '$toolName'"),
+                boundSessionId = activeSid,
+            )
+        }
+
+        val rpcKey = parseRpcRequestKey(activeSid, reqId)
+        val parentJob = currentCoroutineContext()[Job]
+        val reqJob = Job(parentJob)
+        // Pin direct calls and every HTTP batch member to the original arrival, never a newer turn.
+        val initialTurnId = arrivalEnvelope.turnIdAtArrival
+        val initialHaltEpoch = arrivalEnvelope.haltEpochAtArrival
+        val candidateInFlight = rpcKey?.let {
+            InFlightMcpRequest(
+                key = it,
+                turnIdAtStart = initialTurnId,
+                job = reqJob,
+            )
+        }
+
+        val preRegistrationFailure: PreparedRpcReply? = securityGuard.withStateTransitionLock {
+            when {
+                arrivalEnvelope.haltedAtArrival ||
+                    securityGuard.isHalted ||
+                    securityGuard.haltEpoch != initialHaltEpoch -> {
+                    evictLeaseIfMatchingTurn(activeSid, initialTurnId)
+                    PreparedRpcReply(
+                        reqId = reqId,
+                        payload = buildJsonRpcSuccessObj(
+                            reqId,
+                            buildToolErrorResult("HALTED", "Emergency stop circuit breaker is active"),
+                        ),
+                        isToolCall = true,
+                        toolName = toolName,
+                        boundSessionId = activeSid,
+                        boundTurnId = initialTurnId,
+                        boundHaltEpoch = initialHaltEpoch,
+                    )
+                }
+
+                arrivalEnvelope.authModeAtArrival == HostSecurityGuard.AuthorizationMode.DISABLED ||
+                    !securityGuard.isDeviceControlAuthorized -> {
+                    evictLeaseIfMatchingTurn(activeSid, initialTurnId)
+                    PreparedRpcReply(
+                        reqId = reqId,
+                        payload = buildJsonRpcSuccessObj(
+                            reqId,
+                            buildToolErrorResult("UNAUTHORIZED", "Host V2 device control switch is disabled"),
+                        ),
+                        isToolCall = true,
+                        toolName = toolName,
+                        boundSessionId = activeSid,
+                        boundTurnId = initialTurnId,
+                        boundHaltEpoch = initialHaltEpoch,
+                    )
+                }
+
+                activeSid !in activeSessionIds -> {
+                    approvedLeasesBySession.remove(activeSid)
+                    PreparedRpcReply(
+                        reqId = reqId,
+                        payload = buildJsonRpcSuccessObj(
+                            reqId,
+                            buildToolErrorResult("SESSION_TERMINATED", "MCP session is terminated"),
+                        ),
+                        isToolCall = true,
+                        toolName = toolName,
+                        boundSessionId = activeSid,
+                        boundTurnId = initialTurnId,
+                        boundHaltEpoch = initialHaltEpoch,
+                    )
+                }
+
+                !arrivalEnvelope.turnActiveAtArrival ||
+                    !securityGuard.isPromptTurnActive ||
+                    securityGuard.activeTurnId != initialTurnId -> {
+                    evictLeaseIfMatchingTurn(activeSid, initialTurnId)
+                    PreparedRpcReply(
+                        reqId = reqId,
+                        payload = buildJsonRpcSuccessObj(
+                            reqId,
+                            buildToolErrorResult(
+                                "NO_ACTIVE_TURN",
+                                "Prompt turn is inactive or changed since this HTTP request/batch started; stale tool execution is denied",
+                            ),
+                        ),
+                        isToolCall = true,
+                        toolName = toolName,
+                        boundSessionId = activeSid,
+                        boundTurnId = initialTurnId,
+                        boundHaltEpoch = initialHaltEpoch,
+                    )
+                }
+
+                (arrivalEnvelope.authModeAtArrival == HostSecurityGuard.AuthorizationMode.OBSERVE_ONLY ||
+                    securityGuard.currentAuthorizationMode() == HostSecurityGuard.AuthorizationMode.OBSERVE_ONLY) &&
+                    !DeviceToolRegistry.isReadOnlyObservationTool(toolName) -> {
+                    PreparedRpcReply(
+                        reqId = reqId,
+                        payload = buildJsonRpcSuccessObj(
+                            reqId,
+                            buildToolErrorResult(
+                                "READ_ONLY_MODE",
+                                "Host V2 device control is in observe-only mode; mutating tool '$toolName' is denied",
+                            ),
+                        ),
+                        isToolCall = true,
+                        toolName = toolName,
+                        boundSessionId = activeSid,
+                        boundTurnId = initialTurnId,
+                        boundHaltEpoch = initialHaltEpoch,
+                    )
+                }
+
+                rpcKey != null && candidateInFlight != null -> {
+                    val existing = inFlightRequests[rpcKey]
+                    val conflictInActiveTurn = existing != null &&
+                        existing.turnIdAtStart == initialTurnId &&
+                        !existing.cancelledBySessionDelete.get() &&
+                        !existing.cancelledByTurnEnd.get()
+                    if (conflictInActiveTurn) {
+                        PreparedRpcReply(
+                            reqId = reqId,
+                            payload = buildJsonRpcErrorObj(
+                                reqId,
+                                -32600,
+                                "Duplicate in-flight JSON-RPC request id '${rpcKey.idValue}' on session",
+                            ),
+                            boundSessionId = activeSid,
+                        )
+                    } else {
+                        inFlightRequests[rpcKey] = candidateInFlight
+                        null
+                    }
+                }
+
+                else -> null
+            }
+        }
+
+        if (preRegistrationFailure != null) {
+            reqJob.complete()
+            return preRegistrationFailure
+        }
+        val inFlight = candidateInFlight
+
+        val outcome = try {
+            withContext(reqJob) {
+                dispatchGuardedToolCall(
+                    mcpSessionId = activeSid,
+                    toolName = toolName,
+                    args = argsObj,
+                    inFlight = inFlight,
+                    arrivalEnvelope = arrivalEnvelope,
+                )
+            }
+        } catch (ce: CancellationException) {
+            val errPayload = when {
+                inFlight?.cancelledBySessionDelete?.get() == true || activeSid !in activeSessionIds ->
+                    buildToolErrorResult(
+                        "SESSION_TERMINATED",
+                        "MCP session was terminated while '$toolName' was in flight; result suppressed",
+                    )
+                inFlight?.cancelledByTurnEnd?.get() == true ||
+                    !securityGuard.isPromptTurnActive ||
+                    securityGuard.activeTurnId != initialTurnId ->
+                    buildToolErrorResult(
+                        "NO_ACTIVE_TURN",
+                        "Active prompt turn ended or changed while '$toolName' was in flight; result suppressed",
+                    )
+                inFlight?.cancelledByRequestCancel?.get() == true ->
+                    buildToolErrorResult(
+                        "REQUEST_CANCELLED",
+                        "Tool '$toolName' was cancelled by MCP notifications/cancelled",
+                    )
+                else -> {
+                    inFlight?.let { inFlightRequests.remove(it.key, it) }
+                    throw ce
+                }
+            }
+            DispatchedToolOutcome(
+                result = errPayload,
+                executedTurnId = initialTurnId,
+                executedHaltEpoch = initialHaltEpoch,
+            )
+        } catch (failure: Throwable) {
+            inFlight?.let { inFlightRequests.remove(it.key, it) }
+            throw failure
+        } finally {
+            // Keep the record until commit so cancellation during serialization or a later
+            // batch member can still suppress the pending response.
+            reqJob.complete()
+        }
+
+        val provisional = PreparedRpcReply(
+            reqId = reqId,
+            payload = buildJsonRpcSuccessObj(reqId, outcome.result),
+            isToolCall = true,
+            toolName = toolName,
+            observedPackages = outcome.observedPackages,
+            boundSessionId = activeSid,
+            boundTurnId = outcome.executedTurnId,
+            boundHaltEpoch = outcome.executedHaltEpoch,
+            boundAuthEpoch = arrivalEnvelope.authEpochAtArrival,
+            cancelledByRequestFlag = inFlight?.cancelledByRequestCancel,
+            inFlightRecord = inFlight,
+        )
+        // Preserve provenance for the final check under the commit lock.
+        return provisional.copy(payload = computeCommitRevocationOverride(provisional) ?: provisional.payload)
     }
 
     private fun ensureSessionAndTurnActiveOrThrow(
@@ -1145,8 +1236,7 @@ class LocalMcpServer(
         val boundEpoch = arrivalEnvelope.haltEpochAtArrival
         val boundTurnId = arrivalEnvelope.turnIdAtArrival
 
-        // Fast-fail pre-queue check pinned strictly to the HTTP request's initial arrival envelope:
-        // expired batch members fail here in < 1ms without touching any driver or borrowing a newer turn!
+        // Reject stale batch members before queueing; never borrow a newer turn's authorization.
         if (arrivalEnvelope.haltedAtArrival || securityGuard.isHalted || securityGuard.haltEpoch != boundEpoch) {
             return DispatchedToolOutcome(
                 result = buildToolErrorResult("HALTED", "Emergency stop circuit breaker is active"),
@@ -1207,7 +1297,7 @@ class LocalMcpServer(
             )
         }
         val targetPackageArg = if (toolName == DeviceToolRegistry.TOOL_LAUNCH_APP) {
-            val rawPkg = args["packageName"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val rawPkg = (args["packageName"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
             if (!DeviceToolRegistry.isValidAndroidPackageName(rawPkg)) {
                 return DispatchedToolOutcome(
                     result = buildToolErrorResult("INVALID_PACKAGE", "Invalid Android package name '$rawPkg'"),
@@ -1268,7 +1358,7 @@ class LocalMcpServer(
                     val controller = deviceRouter.resolveActiveController()
                         ?: return@withLock buildToolErrorResult(
                             "BACKEND_UNAVAILABLE",
-                            "No V2 device control backend is active (authorize Shizuku, grant Root access, or enable Accessibility service in AgyDroid Settings)",
+                            "No V2 device control backend is active (authorize Shizuku, grant Root access, or enable the host's Accessibility service in Settings)",
                         )
                     if (inFlight != null) {
                         inFlight.driverTeardownMutex.withLock {
@@ -1409,7 +1499,19 @@ class LocalMcpServer(
             entrySnap.logicalHeight?.let { h -> if (w > 0 && h > 0) w to h else null }
         }
 
-        suspend fun verifiedFieldTree(): DeviceController.UiTreeSnapshot {
+        fun invalidateObservation() {
+            approvedLeasesBySession.remove(mcpSessionId)
+            controller.invalidateObservation()
+        }
+
+        suspend fun <T> withInspection(block: suspend () -> T): T = try {
+            block()
+        } catch (failure: Throwable) {
+            invalidateObservation()
+            throw failure
+        }
+
+        suspend fun verifiedFieldTree(): DeviceController.UiTreeSnapshot = withInspection {
             val tree = controller.dumpUiTree(compact = false, windowVerifier = inFlightVerifier, useSharedViewport = false)
             checkActive()
             val window = tree.postCaptureWindow
@@ -1419,7 +1521,7 @@ class LocalMcpServer(
             if (tree.passwordBounds.any { !it.isValid }) {
                 throw DeviceControlException("SENSITIVE_PASSWORD_FIELD", "Cannot locate a protected password field")
             }
-            return tree
+            tree
         }
 
         suspend fun checkGestureFields(x: Int, y: Int, endX: Int, endY: Int) {
@@ -1468,6 +1570,7 @@ class LocalMcpServer(
                     }
 
                 if (verifiedFieldTree().passwordBounds != masks) {
+                    invalidateObservation()
                     throw DeviceControlException("SENSITIVE_PASSWORD_FIELD", "Password field layout changed during capture; discarding frame")
                 }
                 approvedLeasesBySession[mcpSessionId] = ApprovedObservationLease(
@@ -1523,27 +1626,31 @@ class LocalMcpServer(
                 // Pass this session's own viewport (`preferredViewport`) and isolate from shared
                 // `displayScaler.latestViewport` (`useSharedViewport = false`) so returned XML
                 // `scaledCenter` / `scaledViewport` and subsequent `device_tap` ALWAYS use the exact same viewport!
-                val tree = controller.dumpUiTree(
-                    compact = compact,
-                    windowVerifier = inFlightVerifier,
-                    preferredViewport = matchingPriorLease?.viewport,
-                    useSharedViewport = false,
-                )
-                checkActive()
+                val tree = withInspection {
+                    controller.dumpUiTree(
+                        compact = compact,
+                        windowVerifier = inFlightVerifier,
+                        preferredViewport = matchingPriorLease?.viewport,
+                        useSharedViewport = false,
+                    ).also { checkActive() }
+                }
 
                 val postWin = tree.postCaptureWindow ?: entrySnap
                 if (!entrySnap.matchesSameTargetWindow(postWin)) {
-                    evictLeaseIfMatchingTurn(mcpSessionId, boundTurnId)
+                    invalidateObservation()
                     return buildToolErrorResult(
                         "WINDOW_CHANGED_DURING_CAPTURE",
                         "Foreground window changed between host policy check and UI tree completion ('${entrySnap.windowIdentitySummary()}' -> '${postWin.windowIdentitySummary()}'); tree discarded",
                     )
                 }
                 val authorizedFgPkg = postWin.primaryForegroundPackage
-                    ?: return buildToolErrorResult("UNKNOWN_FOREGROUND", "UI tree has no verified foreground owner")
+                    ?: run {
+                        invalidateObservation()
+                        return buildToolErrorResult("UNKNOWN_FOREGROUND", "UI tree has no verified foreground owner")
+                    }
                 val treeOwnerPkg = tree.foregroundPackage
                 if (treeOwnerPkg.isNullOrBlank() || !treeOwnerPkg.equals(authorizedFgPkg, ignoreCase = true)) {
-                    evictLeaseIfMatchingTurn(mcpSessionId, boundTurnId)
+                    invalidateObservation()
                     return buildToolErrorResult(
                         "UI_TREE_UNAVAILABLE",
                         "Dumped UI hierarchy owner ('${treeOwnerPkg ?: "unknown"}') could not be verified as belonging to authorized foreground window '${postWin.windowIdentitySummary()}'; input lease withheld",
@@ -1551,7 +1658,7 @@ class LocalMcpServer(
                 }
                 val verifiedBounds = tree.verifiedBounds ?: postWin.resolveVerifiedTouchableBounds()
                     ?: run {
-                        evictLeaseIfMatchingTurn(mcpSessionId, boundTurnId)
+                        invalidateObservation()
                         return buildToolErrorResult(
                             "UNVERIFIED_WINDOW_BOUNDS",
                             "UI tree window bounds could not be reliably verified for '${postWin.windowIdentitySummary()}'; input lease withheld",
@@ -1707,13 +1814,15 @@ class LocalMcpServer(
                     liveSnap = entrySnap,
                 )
 
-                controller.inputText(
-                    text = text,
-                    pressEnter = pressEnter,
-                    expectedForegroundPackage = lease.approvedPrimaryPackage,
-                    expectedWindow = lease.approvedWindow,
-                    windowVerifier = inFlightVerifier,
-                )
+                withInspection {
+                    controller.inputText(
+                        text = text,
+                        pressEnter = pressEnter,
+                        expectedForegroundPackage = lease.approvedPrimaryPackage,
+                        expectedWindow = lease.approvedWindow,
+                        windowVerifier = inFlightVerifier,
+                    )
+                }
                 buildToolTextSuccess(
                     buildJsonObject {
                         put("status", "ok")
@@ -1750,11 +1859,13 @@ class LocalMcpServer(
                 if (verifiedFieldTree().hasFocusedPasswordField) {
                     throw DeviceControlException("SENSITIVE_PASSWORD_FIELD", "Key input to password fields is protected")
                 }
-                controller.pressKey(
-                    keyCode = safeKey.keyCode,
-                    expectedWindow = boundTargetWindow,
-                    windowVerifier = inFlightVerifier,
-                )
+                withInspection {
+                    controller.pressKey(
+                        keyCode = safeKey.keyCode,
+                        expectedWindow = boundTargetWindow,
+                        windowVerifier = inFlightVerifier,
+                    )
+                }
                 if (safeKey == DeviceToolRegistry.SafeNavigationKey.BACK ||
                     safeKey == DeviceToolRegistry.SafeNavigationKey.HOME ||
                     safeKey == DeviceToolRegistry.SafeNavigationKey.RECENTS
@@ -1919,19 +2030,7 @@ class LocalMcpServer(
             contentType = targetContentType,
             status = HttpStatusCode.OK,
         ) {
-            val postLockOverrides = securityGuard.withStateTransitionLock {
-                val overrides = arrayOfNulls<JsonObject>(replies.size)
-                for (i in replies.indices) {
-                    val reply = replies[i]
-                    if (!alreadyTerminalError[i]) {
-                        overrides[i] = computeCommitRevocationOverride(reply)
-                    }
-                    reply.inFlightRecord?.let { rec ->
-                        inFlightRequests.remove(rec.key, rec)
-                    }
-                }
-                overrides
-            }
+            val postLockOverrides = commitReplies(replies, alreadyTerminalError)
 
             val finalFragments = List(replies.size) { i ->
                 val overrideObj = postLockOverrides[i]
@@ -1949,6 +2048,22 @@ class LocalMcpServer(
             writeFully(committedWireBytes)
             flush()
         }
+    }
+
+    /** Linearization point for direct, HTTP JSON and SSE replies, including mixed batches. */
+    private fun commitReplies(
+        replies: List<PreparedRpcReply>,
+        alreadyTerminalError: BooleanArray? = null,
+    ): Array<JsonObject?> = securityGuard.withStateTransitionLock {
+        val overrides = arrayOfNulls<JsonObject>(replies.size)
+        for (i in replies.indices) {
+            val reply = replies[i]
+            if (alreadyTerminalError?.get(i) != true) {
+                overrides[i] = computeCommitRevocationOverride(reply)
+            }
+            reply.inFlightRecord?.let { inFlightRequests.remove(it.key, it) }
+        }
+        overrides
     }
 
     private suspend fun ApplicationCall.respondJsonRpcError(
@@ -1981,6 +2096,7 @@ class LocalMcpServer(
         const val HEADER_MCP_SESSION_ID = "Mcp-Session-Id"
         const val MCP_PROTOCOL_VERSION_2025_03_26 = "2025-03-26"
         const val MAX_REQUEST_BODY_BYTES = 256 * 1024 // 256 KB
+        private const val DIRECT_SESSION_PREFIX = "direct-"
 
         private val SSE_PREFIX_BYTES = "event: message\ndata: ".toByteArray(StandardCharsets.UTF_8)
         private val SSE_SUFFIX_BYTES = "\n\n".toByteArray(StandardCharsets.UTF_8)

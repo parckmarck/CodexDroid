@@ -39,6 +39,9 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+internal fun <T : Any> readableChild(child: T?): T = child
+    ?: reject("UI_TREE_INCOMPLETE", "Accessibility hierarchy traversal encountered an unreadable child node")
+
 class AgyAccessibilityService : AccessibilityService() {
     private data class ForegroundEvent(val id: Int, val pkg: String, val cls: String?)
     @Volatile private var foreground: ForegroundEvent? = null
@@ -80,9 +83,9 @@ class AgyAccessibilityService : AccessibilityService() {
                     val rawTitle = win.title?.toString()
                     val ownedId = win.type == Win.TYPE_SYSTEM && EmergencyStopOverlay.ownsWindowId(win.id)
                     val windowRoot = root ?: activeRoot?.takeIf { it.windowId == win.id }
-                    val pkg = windowRoot?.packageName?.toString() ?: HOST_PACKAGE.takeIf { ownedId }
+                    val pkg = windowRoot?.packageName?.toString() ?: packageName.takeIf { ownedId }
                     val ownedBall = win.type == Win.TYPE_SYSTEM && (ownedId ||
-                        (EmergencyStopOverlay.isAttached() && pkg == HOST_PACKAGE && rawTitle == EmergencyStopOverlay.WINDOW_TITLE))
+                        (EmergencyStopOverlay.isAttached() && pkg == packageName && rawTitle == EmergencyStopOverlay.WINDOW_TITLE))
                     val title = rawTitle ?: EmergencyStopOverlay.WINDOW_TITLE.takeIf { ownedBall }
                     val cls = foreground?.takeIf { it.id == win.id && it.pkg == pkg }?.cls ?: windowRoot?.className?.toString()
                     VisibleWindowInfo(win.id.toString(), pkg, "${win.id}:$pkg/$cls:$title", bounds,
@@ -136,7 +139,7 @@ class AgyAccessibilityService : AccessibilityService() {
             val children = n.childCount
             if (children > 4096) reject("UI_TREE_TOO_LARGE", "Too many children")
             for (i in 0 until children) {
-                val child = n.getChild(i) ?: continue
+                val child = readableChild(n.getChild(i))
                 try { node(child, depth + 1, i) } finally { child.recycle() }
             }
             xml.endTag(null, "node")
@@ -247,7 +250,6 @@ internal fun mapAccessibilityScreenshotError(errorCode: Int, sdkInt: Int = Build
 
 private fun Rect.asWindowBounds() = WindowBounds(left, top, right, bottom)
 
-private const val HOST_PACKAGE = "io.evanescia.agydroid"
 private val passiveChrome = Regex(
     "(?:Status\\s?Bar|Navigation\\s?Bar|ScreenDecorOverlay(?:Top|Bottom|Left|Right)?|EdgeBackGesture(?:Handler)?" +
         "|SecondaryHomeHandle|GestureHandle|(?:Display)?Cutout(?:Overlay)?|RoundedCornerOverlay)(?:[ _-]?\\d+)?",

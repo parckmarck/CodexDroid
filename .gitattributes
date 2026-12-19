@@ -2,6 +2,7 @@
 *.bat text eol=crlf
 gradlew text eol=lf
 app/src/main/assets/shims/* text eol=lf
+app-codex/src/full/assets/shims/* text eol=lf
 scripts/*.sh text eol=lf
 *.zip binary
 *.so binary

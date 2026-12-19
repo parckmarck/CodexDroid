@@ -187,9 +187,7 @@ class HostSecurityGuard(
 
     fun userBlockedPackagesSnapshot(): Set<String> = customBlockedPackages
 
-    /**
-     * Baseline foreground evaluation API (preserves backward compatibility with standalone guard unit tests).
-     */
+    /** Evaluate a tap against the current foreground package. */
     fun evaluateToolCall(foregroundPackage: String?): GateVerdict =
         evaluateToolInvocation(
             toolName = DeviceToolRegistry.TOOL_TAP,
@@ -374,7 +372,7 @@ class HostSecurityGuard(
                 )
             }
             val activeDialogPkg = (cleanForegrounds + cleanAdditional).firstOrNull { pkg ->
-                pkg != SELF_PACKAGE && pkg in SYSTEM_SECURITY_DIALOG_PACKAGES
+                pkg !in SELF_PACKAGES && pkg in SYSTEM_SECURITY_DIALOG_PACKAGES
             }
             if (activeDialogPkg != null) {
                 return GateVerdict.Denied(
@@ -391,8 +389,8 @@ class HostSecurityGuard(
             }
             val blockedFg = (cleanForegrounds + cleanAdditional).firstOrNull { isPackageBlocked(it) }
             if (blockedFg != null) {
-                val hint = if (blockedFg == SELF_PACKAGE) {
-                    " (AgyDroid blocks screenshot, UI tree, and input on itself; use 'device_launch_app' to switch to a target app)"
+                val hint = if (blockedFg in SELF_PACKAGES) {
+                    " (Screenshot, UI tree, and input are blocked on host apps; use 'device_launch_app' to switch to a target app)"
                 } else {
                     ""
                 }
@@ -413,7 +411,7 @@ class HostSecurityGuard(
             return true
         }
         val lower = normalized.lowercase(Locale.ROOT)
-        if (lower.startsWith("${SELF_PACKAGE.lowercase(Locale.ROOT)}.")) {
+        if (SELF_PACKAGES.any { lower.startsWith("${it.lowercase(Locale.ROOT)}.") }) {
             return true
         }
         return HARDCODED_PROTECTED_LOWER.contains(lower) ||
@@ -429,6 +427,9 @@ class HostSecurityGuard(
 
     companion object {
         const val SELF_PACKAGE = "io.evanescia.agydroid"
+        val SELF_PACKAGES: Set<String> = java.util.Collections.unmodifiableSet(setOf(
+            SELF_PACKAGE, "io.evanescia.codexdroid", "io.evanescia.codexdroid.remote",
+        ))
         const val DEFAULT_MAX_STEPS_PER_TURN = 25
 
         private val SYSTEM_SECURITY_DIALOG_PACKAGES: Set<String> = setOf(
@@ -450,9 +451,7 @@ class HostSecurityGuard(
             "com.android.managedprovisioning",
         )
 
-        val HARDCODED_PROTECTED_PACKAGES: Set<String> = setOf(
-            // Self-protection (anti-self-approval & settings tampering)
-            SELF_PACKAGE,
+        val HARDCODED_PROTECTED_PACKAGES: Set<String> = java.util.Collections.unmodifiableSet(SELF_PACKAGES + setOf(
             // AOSP & OEM permission controllers / installers / VPN / credential dialogs
             "com.android.permissioncontroller",
             "com.google.android.permissioncontroller",
@@ -501,7 +500,7 @@ class HostSecurityGuard(
             "com.google.android.apps.authenticator2",
             "com.azure.authenticator",
             "org.fedorahosted.freeotp",
-        )
+        ))
 
         private val HARDCODED_PROTECTED_LOWER: Set<String> =
             HARDCODED_PROTECTED_PACKAGES.mapTo(HashSet()) { it.lowercase(Locale.ROOT) }

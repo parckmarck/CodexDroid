@@ -73,6 +73,19 @@ class AccessibilityDriver(
     private val jobs = mutableSetOf<Job>()
     @Volatile private var epoch = 0L
     private val observed = AtomicReference<Window?>()
+    @Volatile private var inspectionRequired = false
+
+    override fun invalidateObservation() {
+        synchronized(jobs) {
+            inspectionRequired = true
+            observed.set(null)
+            displayScaler.clearLatestViewport()
+        }
+    }
+
+    private fun requireCompleteInspection() {
+        if (inspectionRequired) reject("OBSERVATION_REQUIRED", "A complete UI tree inspection is required")
+    }
 
     fun abortActiveOperationsSync(): Long {
         val start = System.nanoTime()
@@ -127,6 +140,7 @@ class AccessibilityDriver(
     override suspend fun captureScreenshot(maxLongEdgePx: Int, windowVerifier: Verifier?,
         additionalMasks: List<DeviceController.WindowBounds>) = operation { check ->
         if (sdkInt < 30) reject("SCREENSHOT_UNSUPPORTED_API28", "Use device_ui_tree on API 28-29")
+        requireCompleteInspection()
         val pre = verified(windowVerifier)
         check()
         val frame = bridge.screenshot().use { raw ->
@@ -142,6 +156,7 @@ class AccessibilityDriver(
         }
         synchronized(jobs) {
             check()
+            requireCompleteInspection()
             observed.set(post)
             displayScaler.updateLatestViewport(frame.viewport)
         }
@@ -150,6 +165,14 @@ class AccessibilityDriver(
     }
 
     override suspend fun dumpUiTree(compact: Boolean, windowVerifier: Verifier?, preferredViewport: DisplayScaler.ScaleViewport?,
+        useSharedViewport: Boolean) = try {
+        inspectTree(windowVerifier, preferredViewport, useSharedViewport)
+    } catch (failure: Throwable) {
+        invalidateObservation()
+        throw failure
+    }
+
+    private suspend fun inspectTree(windowVerifier: Verifier?, preferredViewport: DisplayScaler.ScaleViewport?,
         useSharedViewport: Boolean) = operation { check ->
         val pre = verified(windowVerifier)
         val xml = bridge.tree(pre)
@@ -164,10 +187,10 @@ class AccessibilityDriver(
             approvedBounds = bounds, occludingBounds = pre.occludingWindowBounds)
         val post = afterCapture(pre, windowVerifier, tree.allPackages)
         if (tree.rootPackage != post.primaryForegroundPackage) reject("UI_TREE_UNAVAILABLE", "Unverified XML root owner")
-        check()
-        if (useSharedViewport) {
-            synchronized(jobs) {
-                check()
+        synchronized(jobs) {
+            check()
+            inspectionRequired = false
+            if (useSharedViewport) {
                 displayScaler.updateLatestViewport(vp)
                 observed.set(post)
             }
@@ -184,6 +207,7 @@ class AccessibilityDriver(
             val live = verified(verifier, locked)
             locked = live
             if (!live.isSegmentInsideVerifiedWindow(x, y, ex, ey)) reject("OUT_OF_WINDOW_BOUNDS", "Gesture crosses unapproved pixels")
+            requireCompleteInspection()
             chain.dispatch(part, check)
         }
     }
